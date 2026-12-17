@@ -735,8 +735,12 @@ fn draw_single(
         {
             area = area.vertical_scroll_offset((at as f32 * row_height - list_height * 0.5).max(0.0));
         }
+        // The rows touch: `show_rows` counts the spacing it is shown with
+        // between rows, so it is none here too, or the list's measured
+        // length runs past its last row and leaves blank room below it.
+        let spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
         area.show_rows(ui, row_height, lines.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             for line in &lines[range] {
                 match line {
                     TreeLine::Node { row, depth, expandable } => {
@@ -848,6 +852,7 @@ fn draw_single(
                 }
             }
         });
+        ui.spacing_mut().item_spacing.y = spacing;
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.label(egui::RichText::new(format!("Instances Selected: {}", selection.len())).weak());
         });

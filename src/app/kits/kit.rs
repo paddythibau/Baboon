@@ -634,8 +634,19 @@ impl Kit {
     pub(in crate::app) fn holds_clean_document_for(&self, holder: &str) -> bool {
         self.held_documents.iter().any(|(key, holders)| {
             holders.contains(holder)
+                && !self.is_level_resource(key)
                 && !self.parsed_tags.get(key.as_str()).is_some_and(|doc| doc.dirty.is_set())
         })
+    }
+
+    /// Whether the document at `key` is one of a level's resource tags
+    /// (`scenario_scenery_resource` and the like), which a scenario tab
+    /// holds for as long as its level is open: a preview's Material Editor,
+    /// letting go of what it held, leaves those alone.
+    pub(in crate::app) fn is_level_resource(&self, key: &str) -> bool {
+        self.entry_for_key(key)
+            .and_then(|entry| self.names.name_for(entry.group_tag))
+            .is_some_and(|group| group.starts_with("scenario_") && group.ends_with("_resource"))
     }
 
     /// Set one tag's references in the loaded reference index, or with `None`

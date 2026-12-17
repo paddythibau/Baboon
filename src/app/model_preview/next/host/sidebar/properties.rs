@@ -19,8 +19,13 @@
 //!   (`multiselect_update_object.cpp`): every edit a row queued under the
 //!   anchor is copied to each other selected element ([`fan_out`]) and the
 //!   lot is one labelled step (`edit::submit_ops`, P3-B). The Tag Fields
-//!   pane's own queued ops are never touched. A merged placement shows where
-//!   it lives instead of rows (P4-F edits those).
+//!   pane's own queued ops are never touched.
+//! - **Merged placements.** A placement a resource tag holds (Halo 2's, Halo
+//!   3's and Reach's levels keep most of theirs in `scenario_*_resource`
+//!   tags) is read from that tag's document, held for the tab as its moves
+//!   are (`edit::merged_documents`), and its edits go there, one undo step
+//!   each in the level's history (`ElsewhereStep`); the tab's Save writes
+//!   them, as Sapien saves "the scenario and its modified tags".
 //! - **Sapien's custom rows** over the field rows: the object name (a picker
 //!   over `object names`, with New name; one element only, a name being one
 //!   object's), the type (a picker over the palette), and the variant (a
@@ -47,7 +52,9 @@ use blam_tags::game::GameId;
 use blam_tags::{TagFile, TagStruct};
 use eframe::egui;
 
-use super::palettes::{PaletteKind, palette_entries, palette_kinds};
+use super::palettes::{PaletteKind, palette_entries, palette_kinds, resource_palette_kinds};
+use blam_sim::scenario::scenario_edit::{EditTag, TagRole, role_of, subject_paths};
+use crate::app::editor::ElsewhereStep;
 use super::{CardCx, CardDef, CardId, GameSet, ToolbarMenu};
 use crate::app::editor::{
     BlockLabeler, EditSinks, FieldEditContext, FieldScope, RowsView, clean_field_name,
@@ -80,9 +87,6 @@ pub const CARD: CardDef = CardDef {
 /// The view scope the card's rows draw under: their widget ids are not the
 /// Tag Fields pane's.
 pub const PROPERTIES_SCOPE: &str = "scenario-properties";
-
-/// The tallest the rows' scroll area grows before it scrolls.
-const ROWS_MAX_HEIGHT: f32 = 480.0;
 
 /// What the Expert toggle says on hover.
 const EXPERT_HINT: &str = "Expert mode: show the fields the definitions hide, and edit the read-only ones. The editor's own setting.";
@@ -221,9 +225,15 @@ pub fn custom_rows(root: TagStruct<'_>, element: TagStruct<'_>, palette: Option<
 /// number, an ordinary row).
 pub const VARIANT_FIELD: &str = "permutation data/variant name";
 
+/// The block of object names under `root`: the scenario's `object names`,
+/// or a resource tag's own `names`.
+fn names_block(root: TagStruct<'_>) -> &'static str {
+    if root.field("object names").is_some() { "object names" } else { "names" }
+}
+
 /// `object names[i]`'s name: a string, or a string id from Reach on.
 fn object_name(root: TagStruct<'_>, i: usize) -> Option<String> {
-    let entry = root.field("object names")?.as_block()?.element(i)?;
+    let entry = root.field(names_block(root))?.as_block()?.element(i)?;
     entry.read_string("name").or_else(|| entry.read_string_id("name"))
 }
 
@@ -308,21 +318,22 @@ pub fn new_object_name_ops(root: TagStruct<'_>, element: &str, text: &str) -> Re
     if text.is_empty() {
         return Err("type the name first".to_owned());
     }
-    let names = root.field("object names").and_then(|field| field.as_block()).ok_or("this scenario has no object names")?;
+    let block = names_block(root);
+    let names = root.field(block).and_then(|field| field.as_block()).ok_or("this tag has no object names")?;
     if let Some(i) = (0..names.len()).find(|&i| object_name(root, i).is_some_and(|name| name.eq_ignore_ascii_case(text))) {
         return Err(format!("\"{text}\" is already name {i}: pick it from the list"));
     }
     let len = names.len();
     let max = names.definition().max_count() as usize;
     if len >= max {
-        return Err(format!("the scenario holds {max} object names at most"));
+        return Err(format!("the tag holds {max} object names at most"));
     }
     // Field edits apply before block ops: the index is written first and
     // the name appended after it; appending moves no index.
     Ok(DeferredOps {
         pending: vec![PendingFieldEdit { path: format!("{element}/name"), input: len.to_string() }],
         block_ops: vec![BlockOp {
-            path: "object names".to_owned(),
+            path: block.to_owned(),
             kind: BlockEdit::GrowAndSet { len: len + 1, index: len, field: "name".to_owned(), input: text.to_owned(), fill: None },
         }],
         ..DeferredOps::default()
@@ -425,12 +436,9 @@ pub(in crate::app) fn draw_properties(
                 }
                 ui.separator();
             }
-            let queued = egui::ScrollArea::vertical()
-                .id_salt(("scenario-properties-rows", edit.tag_key))
-                .max_height(ROWS_MAX_HEIGHT)
-                .auto_shrink([false, true])
-                .show(ui, |ui| draw_rows(ui, element, &element_path, editable, edit))
-                .inner;
+            // The card scrolls its whole body, so the rows take what height
+            // they need rather than a box of their own inside it.
+            let queued = draw_rows(ui, element, &element_path, editable, edit);
             if editable && !others.is_empty() && !queued.is_empty() {
                 drawn.row_ops = fan_out(&queued, &element_path, &others);
                 drawn.fanned = true;
@@ -523,7 +531,7 @@ fn draw_custom_rows_editable(
             let shown = current.and_then(|i| object_name(root, i)).unwrap_or_else(|| "NONE".to_owned());
             if others.is_empty() {
                 ui.vertical(|ui| {
-                    let count = root.field("object names").and_then(|f| f.as_block()).map_or(0, |b| b.len());
+                    let count = root.field(names_block(root)).and_then(|f| f.as_block()).map_or(0, |b| b.len());
                     egui::ComboBox::from_id_salt(("scenario-properties-name", &salt)).selected_text(shown).width(ui.available_width()).show_ui(ui, |ui| {
                         if ui.selectable_label(current.is_none(), "NONE").clicked() {
                             actions.push(("Name object", set_field_ops(&all, "name", "-1")));
@@ -688,6 +696,10 @@ fn draw_body(ui: &mut egui::Ui, cx: &mut CardCx<'_, '_>) {
         (state.selection.subjects().to_vec(), state.selection.anchor())
     });
     let anchor = anchor.and_then(|anchor| subjects.iter().position(|subject| *subject == anchor));
+    if let Some(source) = common_merged_source(&subjects) {
+        draw_merged(ui, cx, &subjects, anchor, source);
+        return;
+    }
     let targets: Vec<PropertiesTarget> = subjects.iter().map(|subject| target_of(cx, subject)).collect();
     let tag = cx.tag;
     let palettes = cx.game.map(palette_kinds).unwrap_or_default();
@@ -714,6 +726,76 @@ fn draw_body(ui: &mut egui::Ui, cx: &mut CardCx<'_, '_>) {
     }
     for (label, ops) in drawn.actions {
         let _ = edit::submit_ops(cx, label, ops);
+    }
+}
+
+/// The merged tag every one of `subjects` lives in, when they all live in
+/// the same one.
+fn common_merged_source(subjects: &[SubjectRef]) -> Option<u16> {
+    let mut common = None;
+    for subject in subjects {
+        let Some(SubjectSource::Merged(m)) = subject.source() else { return None };
+        if subject.block_id().is_none() || common.is_some_and(|c| c != m) {
+            return None;
+        }
+        common = Some(m);
+    }
+    common
+}
+
+/// The card for placements merged from the level's tag `source` (a resource
+/// tag): their rows read from that tag's document, held for the tab until
+/// it is read, and their edits written into it as their own undo steps.
+fn draw_merged(ui: &mut egui::Ui, cx: &mut CardCx<'_, '_>, subjects: &[SubjectRef], anchor: Option<usize>, source: u16) {
+    let weak = ui.visuals().weak_text_color();
+    let (Some(game), Some(loaded)) = (cx.game, cx.loaded.clone()) else { return };
+    let Some(merge) = loaded.level.scenario.merges.sources.get(usize::from(source)) else { return };
+    let lives_in = format!("{}.{}", merge.path, merge.group);
+    let role = role_of(&EditTag::Merged { group: merge.group.clone(), path: merge.path.clone() });
+    let (Some(edit), Some(role)) = (cx.edit.as_deref_mut(), role) else {
+        ui.label(egui::RichText::new(format!("{} lives in {lives_in}: open that tag to see and edit its fields.", subjects[0].label())).color(weak));
+        return;
+    };
+    let Some(doc) = edit::merged_documents(edit.open_tags, Some(&loaded)).into_iter().find(|doc| doc.source == source) else {
+        edit.out.hold_documents.push((merge.group.clone(), merge.path.clone()));
+        ui.label(egui::RichText::new(format!("Opening {lives_in}…")).color(weak));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    };
+    // Each selected placement's element in the resource tag.
+    let targets: Vec<PropertiesTarget> = subjects
+        .iter()
+        .map(|subject| {
+            let element = subject
+                .block_id()
+                .zip(subject.element_index())
+                .and_then(|(block, index)| Some(subject_paths(game, block, role)?.element_path(&index)));
+            element
+                .as_deref()
+                .and_then(|path| path.strip_suffix(']')?.rsplit_once('['))
+                .and_then(|(block, index)| Some(PropertiesTarget::element(block, index.parse().ok()?)))
+                .unwrap_or_else(|| PropertiesTarget::Other { label: subject.label() })
+        })
+        .collect();
+    let palettes = match role {
+        TagRole::Resource(group) => resource_palette_kinds(game, group),
+        TagRole::Scenario => palette_kinds(game),
+    };
+    ui.label(egui::RichText::new(format!("Stored in {lives_in}")).color(weak).small());
+    // The rows read the resource tag: its root for block indices, its
+    // revision for what players keep, its group for pasting.
+    let saved = (edit.root, edit.document_revision, edit.group_tag);
+    edit.root = Some(doc.tag.root());
+    edit.document_revision = doc.revision;
+    edit.group_tag = doc.tag.header.group_tag;
+    let drawn = draw_properties(ui, doc.tag, &targets, anchor, &palettes, edit);
+    (edit.root, edit.document_revision, edit.group_tag) = saved;
+    if !edit.editable {
+        return;
+    }
+    let steps = (!drawn.row_ops.is_empty()).then_some((EDIT_LABEL, drawn.row_ops)).into_iter().chain(drawn.actions);
+    for (label, ops) in steps {
+        edit.out.labelled_steps_elsewhere.push(ElsewhereStep { tag_key: doc.key.clone(), opened_at: doc.layout, label, ops });
     }
 }
 
@@ -937,6 +1019,53 @@ mod tests {
 
     /// The custom rows read the entries the element indexes; a NONE name
     /// reads NONE, not the first name.
+    #[test]
+    fn a_resource_tags_placements_read_their_names_and_types_from_it() {
+        // Halo 2 keeps a level's scenery in a scenery resource tag, whose
+        // blocks have names of their own (`scenerys`, `names`).
+        let path = crate::core::test_kits::h2ek_tags()
+            .join("scenarios")
+            .join("solo")
+            .join("03a_oldmombasa")
+            .join("resources")
+            .join("03a_oldmombasa.scenario_scenery_resource");
+        if !path.is_file() {
+            crate::core::test_kits::skip_missing("BLAM_TEST_H2EK", &path);
+            return;
+        }
+        let tag = crate::core::source::read_tag_at_path(&path, Some(GameId::Halo2), Some(crate::core::test_kits::definitions()), u32::from_be_bytes(*b"*cen"))
+            .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+        let root = tag.root();
+        let kinds = resource_palette_kinds(GameId::Halo2, "scenario_scenery_resource");
+        let scenery = kinds.iter().find(|kind| kind.kind == ObjectType::Scenery).expect("the resource's scenery palette");
+        assert_eq!(names_block(root), "names");
+        let block = root.field(scenery.block).and_then(|field| field.as_block()).expect("the resource's scenery block");
+        assert!(!block.is_empty(), "the level places scenery");
+        // Placements read their types from the resource's own palette, and
+        // named ones their names from the resource's own names (a shipped
+        // tag has the odd placement with no type).
+        let (mut typed, mut named) = (0, 0);
+        for index in 0..block.len() {
+            let rows = custom_rows(root, block.element(index).unwrap(), Some(scenery));
+            let row = |label: &str| rows.iter().find(|(l, _)| *l == label).map(|(_, value)| value.clone());
+            if row("Type").is_some_and(|ty| ty != "NONE") {
+                typed += 1;
+            }
+            if row("Object name").is_some_and(|name| name != "NONE") {
+                named += 1;
+            }
+        }
+        assert!(typed * 10 > block.len() * 9, "the level's scenery has types: {typed} of {}", block.len());
+        assert!(named > 0, "some of the level's scenery is named");
+        // The card finds the same element the engine's paths name.
+        let role = role_of(&EditTag::Merged { group: "scenario_scenery_resource".to_owned(), path: String::new() }).expect("a resource role");
+        let paths = subject_paths(GameId::Halo2, EngineBlockId::Object(ObjectType::Scenery), role).expect("scenery in the resource");
+        assert_eq!(paths.element_path(&ElementIndex::new(&[3])), format!("{}[3]", scenery.block));
+        // A new name goes into the resource's own names.
+        let ops = new_object_name_ops(root, &format!("{}[0]", scenery.block), "baboon_test_name").unwrap();
+        assert_eq!(ops.block_ops[0].path, "names");
+    }
+
     #[test]
     fn custom_rows_name_the_object_its_type_and_variant() {
         let mut tag = scenario();

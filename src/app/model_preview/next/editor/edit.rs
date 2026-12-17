@@ -296,10 +296,15 @@ pub fn merged_documents<'a>(open: Option<&'a dyn OpenTags>, loaded: Option<&Load
 /// `(group, path)`: a transform of a placement a resource tag holds needs
 /// that tag's document.
 pub fn documents_missing(open: Option<&dyn OpenTags>, loaded: Option<&LoadedLevel>, game: GameId, action: &EditAction) -> Vec<(String, String)> {
-    let (EditAction::SetTransforms { edits, .. }, Some(loaded)) = (action, loaded) else { return Vec::new() };
+    let Some(loaded) = loaded else { return Vec::new() };
+    let subjects: Vec<SubjectRef> = match action {
+        EditAction::SetTransforms { edits, .. } => edits.iter().map(|edit| edit.subject).collect(),
+        EditAction::Delete(subjects) | EditAction::Duplicate(subjects) => subjects.clone(),
+        _ => return Vec::new(),
+    };
     let mut out: Vec<(String, String)> = Vec::new();
-    for edit in edits {
-        let (Some(SubjectSource::Merged(m)), Some(block)) = (edit.subject.source(), edit.subject.block_id()) else { continue };
+    for subject in &subjects {
+        let (Some(SubjectSource::Merged(m)), Some(block)) = (subject.source(), subject.block_id()) else { continue };
         let Some(source) = loaded.level.scenario.merges.sources.get(usize::from(m)) else { continue };
         let tag = EditTag::Merged { group: source.group.clone(), path: source.path.clone() };
         let Some(role) = role_of(&tag) else { continue };
@@ -391,6 +396,87 @@ fn partition(env: &EditEnv<'_>, subjects: &[SubjectRef]) -> (Vec<SubjectRef>, Ve
         }
     }
     (here, skipped)
+}
+
+/// A placement an open merged tag holds: the open document
+/// (`env.merged_docs[doc]`) and its element's block path and index there.
+struct MergedElement {
+    subject: SubjectRef,
+    doc: usize,
+    block: String,
+    index: usize,
+}
+
+/// [`partition`], with the placements an open merged tag (a resource tag)
+/// holds kept apart, to be written there, rather than left out.
+fn partition_merged(env: &EditEnv<'_>, subjects: &[SubjectRef]) -> (Vec<SubjectRef>, Vec<MergedElement>, Vec<String>) {
+    let mut here = Vec::new();
+    let mut merged: Vec<MergedElement> = Vec::new();
+    let mut skipped = Vec::new();
+    for subject in subjects {
+        if !matches!(subject.source(), Some(SubjectSource::Merged(_))) {
+            let (own, why) = partition(env, std::slice::from_ref(subject));
+            for subject in own {
+                if !here.contains(&subject) {
+                    here.push(subject);
+                }
+            }
+            skipped.extend(why);
+            continue;
+        }
+        match merged_element(env, subject) {
+            Ok(element) if !merged.iter().any(|m| m.subject == *subject) => merged.push(element),
+            Ok(_) => {}
+            Err(why) => skipped.push(why),
+        }
+    }
+    (here, merged, skipped)
+}
+
+/// Where the merged placement `subject` is in its open document, or why it
+/// is left out.
+fn merged_element(env: &EditEnv<'_>, subject: &SubjectRef) -> Result<MergedElement, String> {
+    let Some((doc, role)) = transform_target(env, subject)? else {
+        return Err(format!("{}: not a merged placement", subject.label()));
+    };
+    let path = subject
+        .block_id()
+        .zip(subject.element_index())
+        .and_then(|(block, index)| Some(subject_paths(env.game, block, role)?.element_path(&index)))
+        .ok_or_else(|| format!("{}: not an element", subject.label()))?;
+    let (block, index) = path
+        .strip_suffix(']')
+        .and_then(|path| path.rsplit_once('['))
+        .and_then(|(block, index)| Some((block.to_owned(), index.parse().ok()?)))
+        .ok_or_else(|| format!("{}: not a top-level element", subject.label()))?;
+    Ok(MergedElement { subject: *subject, doc, block, index })
+}
+
+/// The ops of the step for open merged document `doc` in `elsewhere`, made
+/// when it has none yet.
+fn elsewhere_ops<'b>(env: &EditEnv<'_>, elsewhere: &'b mut Vec<(String, LayoutStamp, DeferredOps)>, doc: usize) -> &'b mut DeferredOps {
+    let doc = &env.merged_docs[doc];
+    let at = match elsewhere.iter().position(|(key, ..)| *key == doc.key) {
+        Some(at) => at,
+        None => {
+            elsewhere.push((doc.key.clone(), doc.layout, DeferredOps::default()));
+            elsewhere.len() - 1
+        }
+    };
+    &mut elsewhere[at].2
+}
+
+/// The merged elements by document and block, in first-seen order.
+fn merged_by_block(merged: &[MergedElement]) -> Vec<((usize, &str), Vec<&MergedElement>)> {
+    let mut groups: Vec<((usize, &str), Vec<&MergedElement>)> = Vec::new();
+    for element in merged {
+        let key = (element.doc, element.block.as_str());
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, list)) => list.push(element),
+            None => groups.push((key, vec![element])),
+        }
+    }
+    groups
 }
 
 /// Refused when nothing is left to edit.
@@ -574,8 +660,17 @@ fn build_create(env: &EditEnv<'_>, kind: ObjectType, palette_index: u16, positio
 }
 
 fn build_delete(env: &EditEnv<'_>, label: &'static str, subjects: &[SubjectRef]) -> Result<EditBatch, String> {
-    let (here, skipped) = partition(env, subjects);
-    nothing_left(&here, &skipped)?;
+    // A cut copies from the scenario alone: a resource tag's placement it
+    // could not copy is left alone rather than lost.
+    let (here, merged, skipped) = if label == "Cut" {
+        let (here, skipped) = partition(env, subjects);
+        (here, Vec::new(), skipped)
+    } else {
+        partition_merged(env, subjects)
+    };
+    if merged.is_empty() {
+        nothing_left(&here, &skipped)?;
+    }
     let mut ops = DeferredOps::default();
     let mut order = Vec::new();
     for (path, mut list) in by_block(env.game, &here) {
@@ -585,8 +680,17 @@ fn build_delete(env: &EditEnv<'_>, label: &'static str, subjects: &[SubjectRef])
             order.push(subject);
         }
     }
+    // Placements a resource tag holds are deleted there, in the same way.
+    let mut elsewhere = Vec::new();
+    for ((doc, block), mut list) in merged_by_block(&merged) {
+        list.sort_by_key(|element| std::cmp::Reverse(element.index));
+        for element in list {
+            elsewhere_ops(env, &mut elsewhere, doc).block_ops.push(BlockOp { path: block.to_owned(), kind: BlockEdit::Delete(element.index) });
+            order.push(element.subject);
+        }
+    }
     let message = format!("{label}: {} removed", order.len());
-    Ok(EditBatch { label, message, ops, after: SelectionAfter::Deleted(order), skipped, elsewhere: Vec::new() })
+    Ok(EditBatch { label, message, ops, after: SelectionAfter::Deleted(order), skipped, elsewhere })
 }
 
 /// `GrowAndSet` ops that set `fields` of element `index` of a block that
@@ -607,8 +711,10 @@ fn snapshot(tag: &TagFile, path: &str, index: usize) -> Option<TagBlockElement> 
 }
 
 fn build_duplicate(env: &EditEnv<'_>, subjects: &[SubjectRef]) -> Result<EditBatch, String> {
-    let (here, skipped) = partition(env, subjects);
-    nothing_left(&here, &skipped)?;
+    let (here, merged, skipped) = partition_merged(env, subjects);
+    if merged.is_empty() {
+        nothing_left(&here, &skipped)?;
+    }
     let mut ops = DeferredOps::default();
     let mut created = Vec::new();
     let mut ids = IdAlloc::new(env.scenario_path);
@@ -623,8 +729,25 @@ fn build_duplicate(env: &EditEnv<'_>, subjects: &[SubjectRef]) -> Result<EditBat
             created.push(at_index(subject, (len + k) as u32));
         }
     }
+    // Placements a resource tag holds are copied there; their new unique
+    // ids come from the scenario's salts as a scenario placement's do (the
+    // game takes the larger of the scenario's and the resource's salts).
+    let mut elsewhere = Vec::new();
+    for ((doc, block), list) in merged_by_block(&merged) {
+        let tag = env.merged_docs[doc].tag;
+        let len = block_len(tag, block).unwrap_or(0);
+        let elements: Vec<TagBlockElement> = list.iter().filter_map(|element| snapshot(tag, block, element.index)).collect();
+        let n = elements.len();
+        let doc_ops = elsewhere_ops(env, &mut elsewhere, doc);
+        doc_ops.block_ops.push(BlockOp { path: block.to_owned(), kind: BlockEdit::Duplicates { at: len, elements: Arc::from(elements) } });
+        for (k, element) in list.iter().take(n).enumerate() {
+            let Some(kind) = element.subject.block_id() else { continue };
+            set_after(doc_ops, block, len + n, len + k, copy_fixups(env.tag, env.game, kind, &mut ids, false)?);
+            created.push(at_index(&element.subject, (len + k) as u32));
+        }
+    }
     ops.pending.extend(ids.salt_edits().into_iter().map(|(path, input)| PendingFieldEdit { path, input }));
-    Ok(EditBatch { label: "Duplicate", message: format!("Duplicated {}", created.len()), ops, after: SelectionAfter::Select(created), skipped, elsewhere: Vec::new() })
+    Ok(EditBatch { label: "Duplicate", message: format!("Duplicated {}", created.len()), ops, after: SelectionAfter::Select(created), skipped, elsewhere })
 }
 
 /// Whether any placement of the document names object name `name`.
@@ -1262,6 +1385,7 @@ pub fn selection(ctx: &egui::Context, tab_key: &str) -> Vec<SubjectRef> {
 /// Run the tab's next queued request (one a frame; the toolbar calls it
 /// first thing, inside the card scope).
 pub fn flush(cx: &mut CardCx<'_, '_>) {
+    hold_level_documents(cx);
     let (next, more) = cx.tab_state::<EditQueue, _>(|q| {
         let next = q.0.pop_front();
         (next, !q.0.is_empty())
@@ -1275,6 +1399,29 @@ pub fn flush(cx: &mut CardCx<'_, '_>) {
         Some(Pending::Command(command)) => run_command(cx, command),
         None => {}
     }
+}
+
+/// The level whose resource tags a tab has asked to hold.
+#[derive(Clone, Copy, Default)]
+struct HeldFor(Option<u64>);
+
+/// Hold every resource tag the loaded level merged, once a level, so that
+/// selecting, editing or moving a placement one of them holds never waits
+/// for it to be read. Each read re-reads the scenario's model once (nothing
+/// in it changed, so the view is kept).
+fn hold_level_documents(cx: &mut CardCx<'_, '_>) {
+    let Some(loaded) = cx.loaded.clone() else { return };
+    if cx.tab_state::<HeldFor, _>(|held| held.0 == Some(loaded.id)) {
+        return;
+    }
+    let Some(edit) = cx.edit.as_deref_mut() else { return };
+    let open = edit.open_tags;
+    let wanted = loaded.level.scenario.merges.sources.iter().filter(|source| {
+        matches!(role_of(&EditTag::Merged { group: source.group.clone(), path: source.path.clone() }), Some(TagRole::Resource(_)))
+            && open.is_none_or(|open| open.open_document(&source.group, &source.path).is_none())
+    });
+    edit.out.hold_documents.extend(wanted.map(|source| (source.group.clone(), source.path.clone())));
+    cx.tab_state::<HeldFor, _>(|held| held.0 = Some(loaded.id));
 }
 
 /// Run `action`, unless it writes into merged tags (resource tags) not open
@@ -1714,12 +1861,61 @@ mod tests {
         let merged_names = ["levels\\x\\x_scenery.scenario_scenery_resource".to_owned()];
         let merged = SubjectRef::Placement { source: SubjectSource::Merged(0), kind: ObjectType::Scenery, block_index: 0 };
         let why = build(&env(&tag, &merged_names), &EditAction::Delete(vec![merged])).err().expect("refused");
-        assert!(why.contains("lives in levels\\x\\x_scenery.scenario_scenery_resource") && why.contains("open it to edit"), "{why}");
+        assert!(why.contains("lives in levels\\x\\x_scenery.scenario_scenery_resource") && why.contains("could not be opened"), "{why}");
         let edits = vec![TransformEdit { subject: merged, position: Some(point(1.0, 1.0, 1.0)), orientation: None, scale: None }];
         assert!(build(&env(&tag, &merged_names), &EditAction::SetTransforms { label: "Move objects", edits }).is_err());
         let mixed = build(&env(&tag, &merged_names), &EditAction::Delete(vec![merged, scenery(1)])).unwrap();
         assert_eq!(mixed.ops.block_ops.len(), 1);
         assert_eq!(mixed.skipped.len(), 1);
+    }
+
+    /// A delete or duplicate of placements a resource tag holds is written
+    /// into that tag (its own `scenerys` block), highest index first; a
+    /// duplicate's copies are selected, still the resource's; and the
+    /// actions ask for the resource tag while it is not open.
+    #[test]
+    fn a_delete_or_duplicate_of_resource_placements_goes_to_the_resource_tag() {
+        let tag = six_scenery();
+        let mut resource = TagFile::new(locate_definitions_root().join("halo3_mcc/scenario_scenery_resource.json")).unwrap();
+        add(&mut resource, "scenery palette", 1);
+        add(&mut resource, "scenerys", 4);
+        let merged_names = ["levels\\x\\x.scenario_scenery_resource".to_owned()];
+        let docs = [MergedDocument {
+            source: 0,
+            group: "scenario_scenery_resource".to_owned(),
+            path: "levels\\x\\x".to_owned(),
+            key: "file:resource".to_owned(),
+            tag: &resource,
+            revision: (7, 0),
+            layout: LayoutStamp::default(),
+        }];
+        let mut with = env(&tag, &merged_names);
+        with.merged_docs = &docs;
+        let merged = |i: u32| SubjectRef::Placement { source: SubjectSource::Merged(0), kind: ObjectType::Scenery, block_index: i };
+
+        let deleted = build(&with, &EditAction::Delete(vec![merged(1), merged(3), scenery(2)])).unwrap();
+        assert_eq!(deleted.ops.block_ops.len(), 1, "the scenario's own one");
+        let [(key, _, ops)] = <[_; 1]>::try_from(deleted.elsewhere).unwrap_or_else(|e| panic!("one other document, not {}", e.len()));
+        assert_eq!(key, "file:resource");
+        let removed: Vec<(String, usize)> = ops
+            .block_ops
+            .iter()
+            .map(|op| match op.kind {
+                BlockEdit::Delete(i) => (op.path.clone(), i),
+                _ => panic!("{} is not a delete", op.path),
+            })
+            .collect();
+        assert_eq!(removed, [("scenerys".to_owned(), 3), ("scenerys".to_owned(), 1)]);
+        assert_eq!(deleted.after, SelectionAfter::Deleted(vec![scenery(2), merged(3), merged(1)]));
+
+        let copied = build(&with, &EditAction::Duplicate(vec![merged(0)])).unwrap();
+        let [(_, _, ops)] = <[_; 1]>::try_from(copied.elsewhere).unwrap_or_else(|e| panic!("one other document, not {}", e.len()));
+        assert!(matches!(&ops.block_ops[0], BlockOp { path, kind: BlockEdit::Duplicates { at: 4, .. } } if path == "scenerys"), "a copy appended to the resource's scenery");
+        assert_eq!(copied.after, SelectionAfter::Select(vec![merged(4)]));
+
+        // Not open: refused by name, and asked for.
+        let closed = env(&tag, &merged_names);
+        assert!(build(&closed, &EditAction::Delete(vec![merged(1)])).err().is_some_and(|why| why.contains("could not be opened")));
     }
 
     /// A locked structure refuses a delete, a duplicate and a paste but not

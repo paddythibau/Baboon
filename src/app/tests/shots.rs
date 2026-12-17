@@ -1505,7 +1505,13 @@ fn distinct_colours(image: &image::RgbaImage, rect: egui::Rect, pixels_per_point
 #[test]
 fn app_on_wgpu_draws_a_scenario_through_route_a() {
     use crate::app::model_preview::next::host::{self, panel};
-    let root = crate::core::test_kits::kit_tags(GameId::Halo3);
+    // `BABOON_APP_GAME=h2` shoots a Halo 2 kit's level (its kit variable
+    // set), Halo 3's by default.
+    let game = match std::env::var("BABOON_APP_GAME").as_deref() {
+        Ok("h2") => GameId::Halo2,
+        _ => GameId::Halo3,
+    };
+    let root = crate::core::test_kits::kit_tags(game);
     // `BABOON_APP_SCENARIO` (a Halo 3 kit path) shoots another level the
     // same way, to look at with `BABOON_APP_SHOTS`.
     let wanted = std::env::var("BABOON_APP_SCENARIO").unwrap_or_else(|_| "levels/multi/guardian/guardian.scenario".to_owned());
@@ -1514,7 +1520,7 @@ fn app_on_wgpu_draws_a_scenario_through_route_a() {
         .unwrap_or_else(|_| std::path::Path::new(&wanted).parent().and_then(|p| p.to_str()).unwrap_or("levels").replace('\\', "/"));
     let scenario_leaf = std::path::Path::new(&wanted).file_name().and_then(|n| n.to_str()).unwrap_or("guardian.scenario").to_owned();
     if !scenario.exists() {
-        crate::core::test_kits::skip_missing("BLAM_TEST_H3EK", &scenario);
+        crate::core::test_kits::skip_missing(crate::core::test_kits::kit_var(game).unwrap_or("BLAM_TEST_H3EK"), &scenario);
         return;
     }
     let Some(render_state) = wgpu_render_state() else {
@@ -1527,7 +1533,7 @@ fn app_on_wgpu_draws_a_scenario_through_route_a() {
     host::install(&h.ctx, Some(&render_state));
     assert!(host::active(&h.ctx), "the host installs from a render state");
     h.frame(Vec::new());
-    let entries = install_kit_subtree(&mut h, &root, GameId::Halo3, &subtree);
+    let entries = install_kit_subtree(&mut h, &root, game, &subtree);
     println!("{} tags in the subtree", entries.len());
     let open_preview = |h: &mut Harness, rel: &str, ready: &dyn Fn(&Harness) -> bool| {
         let entry = entry_ending_with(&entries, rel);
@@ -1600,7 +1606,7 @@ fn app_on_wgpu_draws_a_scenario_through_route_a() {
                 let (tab, side) = spec.split_once(':').expect("tab:side");
                 let side = if side == "left" { host::sidebar::Side::Left } else { host::sidebar::Side::Right };
                 let tab: &'static str = Box::leak(tab.to_owned().into_boxed_str());
-                state.move_tab(sidebar, Some(blam_tags::game::GameId::Halo3), tab, side, usize::MAX);
+                state.move_tab(sidebar, Some(game), tab, side, usize::MAX);
             }
         });
         for _ in 0..30 {
@@ -1626,6 +1632,38 @@ fn app_on_wgpu_draws_a_scenario_through_route_a() {
                 state.expanded.insert(Box::leak(key.to_owned().into_boxed_str()));
             }
         });
+        // `BABOON_APP_SELECT=<n>` selects the node's nth listed element, so
+        // the Properties card shows it.
+        if let Some(n) = std::env::var("BABOON_APP_SELECT").ok().and_then(|n| n.parse::<usize>().ok()) {
+            let loaded = crate::app::model_preview::next::host::state::with_tab_state::<panel::LevelView, _>(&h.ctx.clone(), &key, |view| {
+                view.0.lock().expect("the view").loaded.clone()
+            });
+            let kit = &h.app.model.kits[h.app.model.active];
+            let tag = kit.parsed_tags.get(&key).expect("the scenario is open").tag();
+            let listing = host::sidebar::hierarchy::build_listing(tag.root(), game, loaded.as_deref().map(|loaded| &loaded.level), Some(node));
+            let subject = listing.entries.get(n).and_then(|entry| entry.subject).expect("a listed element to select");
+            println!("selected {}", subject.label());
+            // `BABOON_APP_TAB=<tab>` shows that right-pane tab (`properties`).
+            if let Ok(tab) = std::env::var("BABOON_APP_TAB") {
+                let tab: &'static str = Box::leak(tab.into_boxed_str());
+                crate::app::model_preview::next::host::state::with_tab_state::<host::sidebar::SidebarState, _>(&h.ctx.clone(), &key, |state| state.tab = Some(tab));
+            }
+            // A placement a resource tag holds waits for that tag to be read.
+            let started = Instant::now();
+            let mut waited = 0;
+            loop {
+                h.frame(Vec::new());
+                if !h.painted.iter().any(|text| text.starts_with("Opening ")) || started.elapsed().as_secs() > 30 {
+                    break;
+                }
+                waited += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            println!("waited {waited} frames for the selection's resource tag");
+            crate::app::model_preview::next::host::state::with_tab_state::<crate::app::model_preview::next::editor::selection::EditorTabState, _>(&h.ctx.clone(), &key, |editor| {
+                editor.select(crate::app::model_preview::next::editor::selection::Selection::single(subject));
+            });
+        }
         for _ in 0..30 {
             h.frame(Vec::new());
             std::thread::sleep(Duration::from_millis(10));

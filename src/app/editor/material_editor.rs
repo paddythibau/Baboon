@@ -273,7 +273,9 @@ impl Baboon {
             })
             .map(String::as_str)
             .collect();
-        let keep: Vec<&str> = keep.iter().copied().chain(huds).collect();
+        // And a scenario tab holds its level's resource tags while it is open.
+        let resources = held.iter().filter(|key| self.model.kits[index].is_level_resource(key)).map(String::as_str);
+        let keep: Vec<&str> = keep.iter().copied().chain(huds).chain(resources).collect();
         self.kit_and_view(index).release_clean_documents_held_by(preview, &keep);
         let kit_state = &self.model.kits[index];
         let released: Vec<PathBuf> = held

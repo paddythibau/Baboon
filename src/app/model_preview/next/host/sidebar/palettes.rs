@@ -79,6 +79,23 @@ pub struct PaletteKind {
     pub palette: PaletteFields,
 }
 
+/// The palettes a `game` resource tag of group `group` holds, as
+/// [`palette_kinds`] gives the scenario's: each block and palette by the
+/// names the resource gives them (Halo 2's `scenerys`).
+pub fn resource_palette_kinds(game: GameId, group: &str) -> Vec<PaletteKind> {
+    rows_for(game)
+        .filter_map(|row| match (row.id, row.palette, row.resource) {
+            (EngineBlockId::Object(kind), Some(palette), Some(resource)) if row.depth() == 1 && resource.group == group => Some(PaletteKind {
+                kind,
+                label: row.label,
+                block: resource.block,
+                palette: PaletteFields { block: resource.palette.unwrap_or(palette.block), ..palette },
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The palettes `game`'s scenario has: every top-level placement row of the
 /// subject table that names one, in the table's order.
 pub fn palette_kinds(game: GameId) -> Vec<PaletteKind> {
