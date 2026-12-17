@@ -47,7 +47,6 @@ pub const CARD: CardDef = CardDef {
     title: "AI Objectives",
     icon: ButtonIcon::TableView,
     games: GameSet::H3_ON,
-    default_open: false,
     // The grid reads the document; the render checks need the level only to draw.
     needs_level: false,
     header: None,
@@ -270,7 +269,8 @@ fn draw_body(ui: &mut egui::Ui, cx: &mut CardCx<'_, '_>) {
 
 fn draw_menu(ui: &mut egui::Ui, menu: ToolbarMenu, cx: &mut CardCx<'_, '_>) {
     overlay::card_menu(ui, menu, cx, CARD_AI_OBJECTIVES);
-    if menu == ToolbarMenu::View && cx.game.is_some_and(|game| GameSet::H3_ON.contains(game)) {
+    if menu == ToolbarMenu::Windows && cx.game.is_some_and(|game| GameSet::H3_ON.contains(game)) {
+        ui.separator();
         let mut open_now = with_tab_state::<ObjectivesWindow, _>(&cx.ctx, cx.tab_key, |window| window.open);
         if ui.baboon_checkbox(&mut open_now, "AI Objectives window").changed() {
             with_tab_state::<ObjectivesWindow, _>(&cx.ctx, cx.tab_key, |window| window.open = open_now);

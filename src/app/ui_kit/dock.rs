@@ -204,6 +204,15 @@ pub(in crate::app) fn split_tabbed_sidebar(area: Rect, width: f32, limits: Sideb
     }
 }
 
+/// Where [`draw_tab_rail`] draws the `index`th tab of a sidebar in
+/// `sidebar`: under its fold button and the line below it.
+pub(in crate::app) fn tab_rail_tab_rect(sidebar: Rect, index: usize) -> Rect {
+    let rail = Rect::from_min_size(sidebar.min, egui::vec2(TAB_RAIL_WIDTH, sidebar.height())).shrink(0.5);
+    let first = rail.top() + TAB_RAIL_INSET + TAB_RAIL_TAB + TAB_RAIL_INSET + TAB_RAIL_INSET + 1.0;
+    let y = first + index as f32 * (TAB_RAIL_TAB + TAB_RAIL_INSET);
+    Rect::from_min_max(egui::pos2(rail.left() + TAB_RAIL_INSET, y), egui::pos2(rail.right() + 0.5, y + TAB_RAIL_TAB))
+}
+
 /// What a tabbed sidebar in `sidebar` leaves its tab: inside the border,
 /// right of the strip.
 pub(in crate::app) fn tab_content_rect(sidebar: Rect) -> Rect {

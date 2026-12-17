@@ -18,7 +18,6 @@ pub const CARD: CardDef = CardDef {
     title: "Log",
     icon: ButtonIcon::Doc,
     games: GameSet::ALL,
-    default_open: false,
     needs_level: false,
     header: Some(draw_header),
     body: draw_body,

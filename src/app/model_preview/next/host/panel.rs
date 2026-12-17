@@ -47,7 +47,7 @@ use blam_render::render::views::render_view::LevelFrame;
 use blam_render::render::render_layer_filter::{AvailableLayers, LevelLayers, available_layers, layered_frame, visible_level_layered};
 use super::sidebar::{self, CardCx, LogLevel, PanelRequests, SidebarState};
 use super::state::{host, with_tab_state};
-use super::toolbar::{TOOLBAR_HEIGHT, ToolMode, draw_toolbar};
+use super::toolbar::{CARD_RADIUS, MENU_STRIP_HEIGHT, TOOLBAR_HEIGHT, ToolMode, draw_toolbar};
 use super::input::{Focus, HistoryStep, Intent, Platform, Probe};
 use super::readouts::{StripValues, draw_status_strip as draw_readouts};
 use super::viewport::{LevelInput, add_level_callback, level_input, level_response, size_px, view_rect};
@@ -70,7 +70,7 @@ use crate::app::editor::FieldEditContext;
 /// How long a newly shown level keeps repainting while its pipelines build.
 const PIPELINE_SETTLE_SECONDS: f64 = 4.0;
 /// The height of the status strip under the level view.
-pub const STATUS_STRIP_HEIGHT: f32 = 22.0;
+pub const STATUS_STRIP_HEIGHT: f32 = crate::app::model_preview::panel::MODEL_PREVIEW_STATS_FOOTER_HEIGHT;
 /// How often an animating level repaints while the window has no focus.
 const UNFOCUSED_REPAINT: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -123,6 +123,8 @@ pub struct VisibleKey {
     pub all_clusters: bool,
     pub layers: LevelLayers,
     pub hidden: Vec<ObjectType>,
+    /// The placements in the hierarchy's hidden editor folders.
+    pub hidden_subjects: Vec<SubjectRef>,
 }
 
 /// The level view of one tab.
@@ -374,10 +376,17 @@ fn draw_page(ui: &mut egui::Ui, page: egui::Rect, tag: &PanelTag<'_>, edit: Opti
             view: &mut inner,
             edit,
             revealed: false,
-            in_flyout: false,
             requests: &mut requests,
         };
-        draw_toolbar(ui, rects.toolbar, sidebar::REGISTRY, &mut cx);
+        draw_toolbar(ui, rects.menus, rects.toolbar, rects.sidebar.page_width, sidebar::REGISTRY, &mut cx);
+        // The view card's border, as the other previews' cards: the view
+        // sits a pixel inside it, so it never paints over it.
+        ui.painter().rect_stroke(
+            rects.card(),
+            f32::from(CARD_RADIUS),
+            egui::Stroke::new(1.0, crate::app::ui_kit::style::foundation_group_edge()),
+            egui::StrokeKind::Inside,
+        );
         sidebar::draw_sidebar(ui, &rects.sidebar, sidebar::REGISTRY, &mut cx);
     }
     sidebar::ai_objectives::draw_window(ui.ctx(), tag.key, tag.tag, tag.game);
@@ -433,13 +442,16 @@ fn draw_page(ui: &mut egui::Ui, page: egui::Rect, tag: &PanelTag<'_>, edit: Opti
 /// Where the scenario tab's parts go in `page`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelRects {
-    /// The toolbar row, across the page.
+    /// The menus' strip, over the panes.
+    pub menus: egui::Rect,
+    /// The view card's header, over the view.
     pub toolbar: egui::Rect,
     /// The level view.
     pub view: egui::Rect,
     /// The status strip under the view.
     pub strip: egui::Rect,
-    /// The sidebar or rail, beside the view and its strip.
+    /// The left pane, and the sidebar or its tab strip, beside the
+    /// toolbar, the view and its strip.
     pub sidebar: sidebar::SidebarLayout,
 }
 
@@ -451,15 +463,30 @@ pub fn panel_rects(ctx: &egui::Context, tab_key: &str, page: egui::Rect) -> Pane
 
 /// Lays `page` out for a sidebar in `state`.
 pub fn page_rects(state: &SidebarState, page: egui::Rect) -> PanelRects {
-    let toolbar_bottom = (page.top() + TOOLBAR_HEIGHT).min(page.bottom());
-    let toolbar = egui::Rect::from_min_max(page.min, egui::pos2(page.right(), toolbar_bottom));
-    let body = egui::Rect::from_min_max(egui::pos2(page.left(), toolbar_bottom), page.max);
-    let sidebar = sidebar::layout(state, body);
+    let menus_bottom = (page.top() + MENU_STRIP_HEIGHT).min(page.bottom());
+    let menus = egui::Rect::from_min_max(page.min, egui::pos2(page.right(), menus_bottom));
+    // The panes under the menus. A pixel short of the page's bottom, so the
+    // card's bottom border isn't cut in half there.
+    let panes = egui::Rect::from_min_max(
+        egui::pos2(page.left(), (menus_bottom + 4.0).min(page.bottom())),
+        egui::pos2(page.right(), page.bottom() - 1.0),
+    );
+    let sidebar = sidebar::layout(state, panes);
     let main = sidebar.main;
-    let strip_top = (main.bottom() - STATUS_STRIP_HEIGHT).max(main.top());
-    let view = egui::Rect::from_min_max(main.min, egui::pos2(main.right(), strip_top));
+    let toolbar_bottom = (main.top() + TOOLBAR_HEIGHT).min(main.bottom());
+    let toolbar = egui::Rect::from_min_max(main.min, egui::pos2(main.right(), toolbar_bottom));
+    let strip_top = (main.bottom() - STATUS_STRIP_HEIGHT).max(toolbar_bottom);
+    // The view, a pixel in from the card's border at either side.
+    let view = egui::Rect::from_min_max(egui::pos2(main.left() + 1.0, toolbar_bottom), egui::pos2(main.right() - 1.0, strip_top));
     let strip = egui::Rect::from_min_max(egui::pos2(main.left(), strip_top), main.max);
-    PanelRects { toolbar, view, strip, sidebar }
+    PanelRects { menus, toolbar, view, strip, sidebar }
+}
+
+impl PanelRects {
+    /// The view's card: its header, the view and its footer.
+    pub fn card(&self) -> egui::Rect {
+        egui::Rect::from_min_max(self.toolbar.min, self.strip.max)
+    }
 }
 
 /// What a finished load tells the tab's log.
@@ -505,13 +532,16 @@ pub fn draw_status_strip(
     if rect.height() < 1.0 || rect.width() < 1.0 {
         return;
     }
+    // The card's footer, as the other previews' footers.
     let painter = ui.painter_at(rect);
+    let corners = egui::CornerRadius { sw: CARD_RADIUS, se: CARD_RADIUS, ..Default::default() };
+    painter.rect_filled(rect, corners, crate::app::ui_kit::style::foundation_section_bar());
     painter.hline(rect.x_range(), rect.top() + 0.5, egui::Stroke::new(1.0, crate::app::ui_kit::style::foundation_group_edge()));
     let camera = match (inner.camera, loaded) {
         (Some((id, camera)), Some(loaded)) if id == loaded.id => camera,
         _ => {
             painter.text(
-                rect.left_center() + egui::vec2(6.0, 0.0),
+                rect.left_center() + egui::vec2(10.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 "Right-drag, Option/Alt+drag or hold Space to look; W/A/S/D to move; ? lists every binding.",
                 egui::FontId::proportional(12.0),
@@ -544,7 +574,7 @@ pub fn draw_status_strip(
         note: note.as_deref(),
         problem: problem.as_deref(),
     };
-    draw_readouts(ui, rect.shrink2(egui::vec2(0.0, 1.0)), key, &values);
+    draw_readouts(ui, rect.shrink2(egui::vec2(4.0, 1.0)), key, &values);
 }
 
 fn centre_note(ui: &egui::Ui, rect: egui::Rect, text: &str, colour: egui::Color32) {
@@ -791,6 +821,7 @@ fn draw_level_view(ui: &mut egui::Ui, rect: egui::Rect, key: &str, game: Option<
     let overlay = Arc::new(overlay);
     // The placement types the hierarchy hides (P1-D): a toggle re-walks.
     let hidden = super::sidebar::hierarchy::hidden_types(ui.ctx(), key, loaded.level.scenario.game);
+    let hidden_subjects = super::sidebar::hierarchy::hidden_subjects(ui.ctx(), key, &loaded.level);
     inner.camera = Some((loaded.id, camera));
     let tab_key = key;
     // POP-IN: the view is shown once a frame of it leaves nothing out;
@@ -830,11 +861,11 @@ fn draw_level_view(ui: &mut egui::Ui, rect: egui::Rect, key: &str, game: Option<
         // repaint the panel while they turn.
         super::present::draw_loading_card(ui, rect, super::present::BUILDING_NOTE, &report.progress());
     }
-    let key = VisibleKey { level: loaded.id, camera, size, all_clusters: inner.all_clusters, layers: inner.layers, hidden };
+    let key = VisibleKey { level: loaded.id, camera, size, all_clusters: inner.all_clusters, layers: inner.layers, hidden, hidden_subjects };
     if inner.visible.as_ref().is_none_or(|(k, _)| *k != key) || inner.live.has_overrides() {
         let mut visible = visible_level_layered(&loaded.level, &loaded.scene, &camera, size, inner.all_clusters, &mut inner.cluster_state, inner.layers);
         inner.live.fix_visible(loaded, &mut visible, &camera.view(size), inner.all_clusters, inner.layers);
-        super::sidebar::hierarchy::retain_shown(&mut visible.visible, &key.hidden, |i| scene.instances.get(i as usize).and_then(|instance| index.subject_of_pick(instance.pick)));
+        super::sidebar::hierarchy::retain_shown(&mut visible.visible, &key.hidden, &key.hidden_subjects, |i| scene.instances.get(i as usize).and_then(|instance| index.subject_of_pick(instance.pick)));
         inner.visible = Some((key, Arc::new(visible)));
     }
     // The layers the level has, once it has been walked (its per-view
@@ -920,22 +951,31 @@ mod tests {
     fn the_page_is_the_toolbar_over_the_view_and_its_strip_beside_the_sidebar() {
         let page = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1400.0, 800.0));
         let rects = page_rects(&SidebarState::default(), page);
-        assert_eq!(rects.toolbar, egui::Rect::from_min_size(page.min, egui::vec2(1400.0, TOOLBAR_HEIGHT)));
+        assert_eq!((rects.menus.min, rects.menus.width()), (page.min, page.width()), "the menus span the page's top");
+        assert_eq!(rects.menus.height(), MENU_STRIP_HEIGHT);
+        assert_eq!(rects.toolbar.height(), TOOLBAR_HEIGHT);
         assert_eq!(rects.view.top(), rects.toolbar.bottom());
         assert_eq!(rects.view.bottom(), rects.strip.top());
         assert_eq!(rects.strip.height(), STATUS_STRIP_HEIGHT);
-        assert_eq!(rects.strip.bottom(), page.bottom());
-        assert_eq!((rects.view.left(), rects.view.right()), (rects.strip.left(), rects.strip.right()));
+        assert_eq!(rects.strip.bottom(), page.bottom() - 1.0, "a pixel short, so its border shows");
+        assert_eq!((rects.view.left(), rects.view.right()), (rects.strip.left() + 1.0, rects.strip.right() - 1.0), "inside the card's border");
         assert!(!rects.sidebar.rail);
         assert_eq!(rects.sidebar.side.width(), sidebar::DEFAULT_WIDTH);
-        assert_eq!(rects.sidebar.side.top(), rects.toolbar.bottom(), "the sidebar starts under the toolbar");
-        assert_eq!(rects.view.right(), rects.sidebar.handle.left());
+        assert_eq!(rects.sidebar.side.top(), rects.toolbar.top(), "the sidebar starts level with the view's card, under the menus");
+        assert_eq!(rects.view.right() + 1.0, rects.sidebar.handle.left());
+        let (pane, handle) = rects.sidebar.left.expect("the Hierarchy's pane");
+        assert_eq!((pane.left(), pane.top()), (page.left(), rects.toolbar.top()));
+        assert_eq!(rects.toolbar.left(), handle.right(), "the card spans the view, between the panes");
         // Control: a laptop-narrow page folds the sidebar to the rail and
         // gives the view the room.
         let narrow = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 800.0));
         let rects = page_rects(&SidebarState::default(), narrow);
         assert!(rects.sidebar.rail);
-        assert_eq!(rects.view.width(), 800.0 - sidebar::RAIL_WIDTH - sidebar::LIMITS.gap);
+        let (pane, _) = rects.sidebar.left.expect("the Hierarchy's pane");
+        assert_eq!(
+            rects.view.width() + 2.0,
+            800.0 - pane.width() - sidebar::LEFT_LIMITS.gap - crate::app::ui_kit::dock::TAB_RAIL_WIDTH - sidebar::LIMITS.gap
+        );
     }
 
     /// A scenario's tab as the editor hosts it: a header over the panel,
@@ -1062,19 +1102,29 @@ mod tests {
             assert_eq!(pass.header_top, header_top, "pass {i}: the header moved");
         }
 
-        // Control: the same scroll over the card column scrolls the column
-        // (its first text rises), and still not the page.
-        let side = rects.sidebar.side;
+        // Control: a scroll over a card scrolls its body, and still not the
+        // page: the Log's, filled, as no level loads here to fill the other
+        // tabs. It sits at its newest line, so the scroll goes back up and
+        // its first text drops.
+        for line in 0..80 {
+            sidebar::log::push(&rig.ctx, PAGE_KEY, LogLevel::Info, format!("line {line}"));
+        }
+        with_tab_state::<SidebarState, _>(&rig.ctx, PAGE_KEY, |state| state.tab = Some(sidebar::CardId::LOG.0));
+        rig.pass(Vec::new());
+        let content = crate::app::ui_kit::dock::tab_content_rect(rects.sidebar.side);
+        let side = egui::Rect::from_min_max(content.min + egui::vec2(0.0, 56.0), content.max);
         let before = rig.pass(Vec::new());
-        let (text, _) = first_text_in(&before.output, side).expect("the card column paints text");
+        let (text, _) = first_text_in(&before.output, side).expect("the card paints text");
         let at = crate::app::text_rect(&before.output, &text).expect("the card's text is painted");
-        let passes = rig.scroll_at(side.center(), egui::vec2(0.0, -120.0));
+        let passes = rig.scroll_at(side.center(), egui::vec2(0.0, 120.0));
         for (i, pass) in passes.iter().enumerate() {
             assert_eq!(pass.offset, 0.0, "pass {i}: the tag page scrolled under the cards");
             assert_eq!(pass.header_top, header_top, "pass {i}: the header moved");
         }
-        let after = crate::app::text_rect(&passes.last().unwrap().output, &text).expect("the card's text is still painted");
-        assert!(after.top() < at.top() - 1.0, "the card column scrolled: {text:?} from {} to {}", at.top(), after.top());
+        // Its rows are drawn only while in view: the first in view now is an
+        // older line.
+        let (after, _) = first_text_in(&passes.last().unwrap().output, side).expect("the card still paints text");
+        assert_ne!(after, text, "the card scrolled: {text:?} at {} is still first", at.top());
     }
 
     #[test]

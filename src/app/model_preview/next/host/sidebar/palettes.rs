@@ -56,7 +56,6 @@ pub const CARD: CardDef = CardDef {
     title: "Palettes",
     icon: ButtonIcon::Tag,
     games: GameSet::ALL,
-    default_open: false,
     // The palettes are the document's: no level needed.
     needs_level: false,
     header: None,

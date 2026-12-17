@@ -1522,7 +1522,8 @@ fn app_on_wgpu_draws_a_scenario_through_route_a() {
         return;
     };
     println!("adapter: {:?}, target {:?}", render_state.adapter.get_info().name, render_state.target_format);
-    let mut h = Harness::recording();
+    // `BABOON_SHOT_DARK` shoots the dark theme.
+    let mut h = Harness::recording().with_theme(std::env::var_os("BABOON_SHOT_DARK").is_some());
     host::install(&h.ctx, Some(&render_state));
     assert!(host::active(&h.ctx), "the host installs from a render state");
     h.frame(Vec::new());
@@ -1583,6 +1584,47 @@ fn app_on_wgpu_draws_a_scenario_through_route_a() {
             camera.yaw = v[3];
             camera.pitch = v[4];
             inner.camera = Some((loaded.id, camera));
+        });
+        for _ in 0..30 {
+            h.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // `BABOON_APP_MOVE=<tab>:<left|right>,…` drags tabs to those panes, in
+    // order (`view:left`, `hierarchy:right`).
+    if let Ok(moves) = std::env::var("BABOON_APP_MOVE") {
+        let key = entry_ending_with(&entries, &scenario_leaf).key.clone();
+        let sidebar = host::sidebar::REGISTRY;
+        crate::app::model_preview::next::host::state::with_tab_state::<host::sidebar::SidebarState, _>(&h.ctx.clone(), &key, |state| {
+            for spec in moves.split(',') {
+                let (tab, side) = spec.split_once(':').expect("tab:side");
+                let side = if side == "left" { host::sidebar::Side::Left } else { host::sidebar::Side::Right };
+                let tab: &'static str = Box::leak(tab.to_owned().into_boxed_str());
+                state.move_tab(sidebar, Some(blam_tags::game::GameId::Halo3), tab, side, usize::MAX);
+            }
+        });
+        for _ in 0..30 {
+            h.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // `BABOON_APP_NODE=<catalog key>` (`scen` for Scenery) picks that
+    // Hierarchy node, so its elements list under the tree.
+    if let Ok(node) = std::env::var("BABOON_APP_NODE") {
+        let key = entry_ending_with(&entries, &scenario_leaf).key.clone();
+        let node: &'static str = Box::leak(node.into_boxed_str());
+        crate::app::model_preview::next::host::state::with_tab_state::<host::sidebar::hierarchy::HierarchyState, _>(&h.ctx.clone(), &key, |state| {
+            state.node = Some(node);
+            // `BABOON_APP_SINGLE=1` lays it out as one list.
+            if std::env::var_os("BABOON_APP_SINGLE").is_some() {
+                state.layout = host::sidebar::hierarchy::HierarchyLayout::Single;
+            }
+            // `BABOON_APP_FOLDERS=1` ticks Group by folder.
+            state.folders = std::env::var_os("BABOON_APP_FOLDERS").is_some();
+            // `BABOON_APP_EXPAND=<key>,…` opens those nodes too (`item,unit`).
+            for key in std::env::var("BABOON_APP_EXPAND").unwrap_or_default().split(',').filter(|key| !key.is_empty()) {
+                state.expanded.insert(Box::leak(key.to_owned().into_boxed_str()));
+            }
         });
         for _ in 0..30 {
             h.frame(Vec::new());

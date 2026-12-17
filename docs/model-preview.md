@@ -70,6 +70,19 @@ The arrow on its right opens a menu that sets the image's size as a **scale** of
 
 Heat haze, refraction and other effects that bend what is behind the model have nothing to bend over a transparent background, so they aren't in the image.
 
+## Scenarios (the level view)
+
+A scenario on the new renderer opens in its own layout: a menu strip (**File**, **Edit**, **View**, **Windows**, **Scenario** and **Tools**) along the top, then up to three panes side by side, the **Hierarchy** on the left, the view in the middle with the usual card header and footer, and the tabbed sidebar on the right.
+
+- **The sidebar's tabs** group the level's cards: **View** (Level, Layers & render, Clusters & structure), **Properties**, **Tools** (Camera, Tool options, Measure), **Palettes**, **Markers** (Netgame / MP, Volumes, Cinematics, Comments), **Environment** (Lighting, Sound), **AI** (AI layout, AI Objectives) and **Log**. A tab's cards stack, each folding on its own; a card alone on its tab fills it.
+- **Windows** has a checkbox per card, to show or hide it, and from Halo 3 on the **AI Objectives window**. **View** keeps folding the sidebar, Reset layout and the view's own toggles.
+- **Rearranging:** drag a tab up or down its strip to reorder it, or onto the other pane to move it there. A pane with one tab shows no strip, and is dragged by its header. Drag a pane's last tab away and the pane closes; while dragging, an outlined zone at the view's edge makes a pane where there is none. **View → Reset layout** puts every card and tab back. The layout lasts until the tab closes.
+- **The Hierarchy** lists the scenario's parts as a tree, with guide lines like the navigation pane's. Its **View** dropdown picks the layout:
+  - **Tree and list** (the default): the tree in one box and the picked part's instances in another, split half and half; drag the gap between them to resize, and double-click it to even them. **Group by folder** groups the list under the scenario's editor folders.
+  - **Single list:** one list, with a part's instances opening under it like folders, grouped under the editor folders. Each editor folder has a checkbox that hides its objects in the view, whichever part they're under.
+- **Instance names:** an instance shows its own name, or else its object tag's name (`marine`), never `biped0`. One that lives in another tag names it in brackets, but not the scenario's own resource tags.
+- **Folder colours:** Units are orange like the biped and vehicle icons, Items blue like the weapon and equipment icons, and Devices green like the device icons; the other folders are white.
+
 ## Decorator sets
 
 A Halo 3, ODST, Reach or Halo 4 `.decorator_set` opens in the Model Preview. A level bakes where its decorators stand and how they are lit, so a set on its own has neither: the preview stands its types on a patch of flat ground, filled the way the game's brush fills one. Each decorator gets a type (by its placement weight, where the game has one), a spot kept its type's minimum distance from the others of its type, a random spin if the type rotates at random, and a tilt, hover, scale, wind motion and mix of the type's three colours from its ranges. The ground is flat, so *align to normal* and *rotate x axis down* change nothing; Reach's and Halo 4's *align random* turns a type's up to a random direction.

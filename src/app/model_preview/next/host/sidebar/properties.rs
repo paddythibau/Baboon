@@ -70,7 +70,6 @@ pub const CARD: CardDef = CardDef {
     title: "Properties",
     icon: ButtonIcon::ToolInspect,
     games: GameSet::ALL,
-    default_open: true,
     // Nothing can be selected before the level is shown.
     needs_level: true,
     header: Some(draw_header),
