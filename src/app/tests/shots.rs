@@ -1669,18 +1669,53 @@ fn app_on_wgpu_draws_a_scenario_through_route_a() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    // `BABOON_APP_MENU=windows` opens the Windows menu for the shot.
+    if std::env::var("BABOON_APP_MENU").as_deref() == Ok("windows") {
+        h.click("Windows", 0);
+        h.idle(6);
+    }
+    // `BABOON_APP_TAB_MENU=<tab>` right-clicks that tab in its strip
+    // (`view`, `markers`), opening its menu for the shot.
+    if let Ok(tab) = std::env::var("BABOON_APP_TAB_MENU") {
+        let key = entry_ending_with(&entries, &scenario_leaf).key.clone();
+        let kit = h.app.model.kits[h.app.model.active].id;
+        // The panel sits inside the tag page, under its header: move the
+        // page's edges by however far the view laid out from it misses the
+        // view drawn.
+        let mut page = h.tag_page_rect(kit, &key);
+        let drawn = h.paint_callback_rects()[0];
+        let guess = panel::panel_rects(&h.ctx.clone(), &key, page).view;
+        page.min += drawn.min - guess.min;
+        page.max += drawn.max - guess.max;
+        let rects = panel::panel_rects(&h.ctx.clone(), &key, page);
+        assert_eq!(rects.view, drawn, "the panel's page found");
+        let state = crate::app::model_preview::next::host::state::with_tab_state::<host::sidebar::SidebarState, _>(&h.ctx.clone(), &key, |state| state.clone());
+        let [left, right] = state.sides(host::sidebar::REGISTRY, Some(game));
+        let (pane, index) = match right.iter().position(|t| t.id == tab) {
+            Some(i) => (rects.sidebar.side, i),
+            None => (rects.sidebar.left.expect("a left pane").0, left.iter().position(|t| t.id == tab).expect("the tab is in a pane")),
+        };
+        let at = crate::app::ui_kit::dock::tab_rail_tab_rect(pane, index).center();
+        h.press_at(at, egui::PointerButton::Secondary);
+        h.idle(6);
+    }
     let rects = h.paint_callback_rects();
     assert_eq!(rects.len(), 1, "one route A callback for the scenario's view");
     // Pipelines build on workers and a frame drawn while one builds leaves
     // its draws out: shoot until a level frame drew everything (a level
     // that did not load draws the synthetic scene, which waits on none).
     let started = Instant::now();
+    // A menu shot takes one frame more once settled: the first can still
+    // show the view's loading note under the menu.
+    let mut more = usize::from(std::env::var_os("BABOON_APP_MENU").is_some() || std::env::var_os("BABOON_APP_TAB_MENU").is_some());
     let shot = loop {
         let shot = h.shoot_wgpu(&render_state);
         let renderer = render_state.renderer.read();
         let resources = renderer.callback_resources.get::<blam_render::render::views::render_view::ViewportResources>();
         let settled = failed.is_some() || resources.is_some_and(blam_render::render::views::render_view::ViewportResources::level_settled);
-        if settled {
+        if settled && more > 0 {
+            more -= 1;
+        } else if settled {
             if let Some(stats) = resources.and_then(blam_render::render::views::render_view::ViewportResources::last_stats) {
                 println!("frame: {} draws, {} instances, {} triangles", stats.draws, stats.instances, stats.triangles);
             }

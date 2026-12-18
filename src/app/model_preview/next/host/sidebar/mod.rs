@@ -73,11 +73,12 @@ pub use self::log::LogLevel;
 use crate::app::editor::FieldEditContext;
 use crate::app::editor::fields::{BoxPart, draw_foundation_box_opened, draw_foundation_card};
 use blam_render::main::main_game::LoadedLevel;
-use crate::app::ui_kit::button_icons::{ButtonIcon, close_menu, icon_menu_button};
+use crate::app::ui_kit::button_icons::{ButtonIcon, close_menu, icon_menu_button, menu_config};
 use crate::app::ui_kit::dock::{
     RailIcon, RailTab, SidebarLimits, SidebarSplit, TAB_RAIL_WIDTH, draw_sidebar_resize_handle, draw_tab_rail,
     split_left_sidebar, split_tabbed_sidebar, tab_rail_tab_rect,
 };
+use crate::app::ui_kit::CheckboxUi as _;
 use crate::app::ui_kit::style::subtle_dark;
 
 /// The sidebar's width when the tab first shows.
@@ -385,11 +386,7 @@ impl SidebarState {
     }
 
     pub fn set_hidden(&mut self, card: CardId, hidden: bool) {
-        if hidden {
-            self.hidden.insert(card);
-        } else {
-            self.hidden.remove(&card);
-        }
+        set_hidden(&mut self.hidden, card, hidden);
     }
 
     /// Whether the sidebar is folded to its tabs on a page `page_width` wide.
@@ -440,15 +437,15 @@ impl SidebarState {
 
     /// Every tab, each group's cards together where its first card is.
     fn all_tabs<'r>(&self, registry: &'r [CardDef], game: Option<GameId>) -> Vec<SidebarTab<'r>> {
-        let mut tabs: Vec<SidebarTab<'r>> = Vec::new();
-        for card in self.shown(registry, game) {
-            let group = TAB_GROUPS.iter().find(|group| group.cards.contains(&card.id));
-            let (id, title, icon) = group.map_or((card.id.0, card.title, card.icon), |group| (group.id, group.title, group.icon));
-            match tabs.iter_mut().find(|tab| tab.id == id) {
-                Some(tab) => tab.cards.push(card),
-                None => tabs.push(SidebarTab { id, title, icon, cards: vec![card] }),
-            }
-        }
+        tabs_of(self.shown(registry, game))
+    }
+
+    /// Every tab with every card `game` has, hidden ones included, in the
+    /// panes' order (the left pane's, then the right's): what the Windows
+    /// menu and a tab's right-click menu list.
+    pub fn every_tab<'r>(&self, registry: &'r [CardDef], game: Option<GameId>) -> Vec<SidebarTab<'r>> {
+        let mut tabs = tabs_of(self.arranged(registry, game));
+        tabs.sort_by_key(|tab| (self.side_of(tab.id) as usize, self.placement.iter().position(|(id, _)| *id == tab.id).unwrap_or(usize::MAX)));
         tabs
     }
 
@@ -502,6 +499,56 @@ impl SidebarState {
             Side::Right => self.tab = Some(tab),
         }
     }
+}
+
+fn set_hidden(hidden: &mut HashSet<CardId>, card: CardId, hide: bool) {
+    if hide {
+        hidden.insert(card);
+    } else {
+        hidden.remove(&card);
+    }
+}
+
+/// `cards` as tabs: each group's together where its first card is, the
+/// rest a tab each.
+fn tabs_of(cards: Vec<&CardDef>) -> Vec<SidebarTab<'_>> {
+    let mut tabs: Vec<SidebarTab<'_>> = Vec::new();
+    for card in cards {
+        let group = TAB_GROUPS.iter().find(|group| group.cards.contains(&card.id));
+        let (id, title, icon) = group.map_or((card.id.0, card.title, card.icon), |group| (group.id, group.title, group.icon));
+        match tabs.iter_mut().find(|tab| tab.id == id) {
+            Some(tab) => tab.cards.push(card),
+            None => tabs.push(SidebarTab { id, title, icon, cards: vec![card] }),
+        }
+    }
+    tabs
+}
+
+/// A checkbox per card of `tab` that shows or hides it (`hidden` is
+/// [`SidebarState::hidden`]): the Windows menu's rows, and a tab's
+/// right-click menu.
+pub fn card_checkboxes(ui: &mut Ui, tab: &SidebarTab<'_>, hidden: &mut HashSet<CardId>) {
+    for card in &tab.cards {
+        let mut shown = !hidden.contains(&card.id);
+        if ui.baboon_checkbox(&mut shown, card.title).changed() {
+            set_hidden(hidden, card.id, !shown);
+        }
+    }
+}
+
+/// A tab's right-click menu: its cards, ticked while shown. From
+/// [`SidebarState::every_tab`], so a card unticked here can be ticked
+/// again.
+fn tab_menu(ui: &mut Ui, every_tab: &[SidebarTab<'_>], id: &'static str, hidden: &mut HashSet<CardId>) {
+    if let Some(tab) = every_tab.iter().find(|tab| tab.id == id) {
+        menu_heading(ui, tab.title);
+        card_checkboxes(ui, tab, hidden);
+    }
+}
+
+/// A small muted heading over a run of menu rows.
+pub fn menu_heading(ui: &mut Ui, text: &str) {
+    ui.label(egui::RichText::new(text).color(subtle_dark()).small());
 }
 
 /// Where the left pane, the view's column and the sidebar go.
@@ -603,6 +650,7 @@ pub fn draw_sidebar(ui: &mut Ui, layout: &SidebarLayout, registry: &[CardDef], c
         }
     }
     let [left_tabs, right_tabs] = state.sides(registry, cx.game);
+    let every_tab = state.every_tab(registry, cx.game);
     let mut out = SidebarOutput::default();
     let mut action = None;
     // Where each tab's drag starts: a tab in a strip, or the header of a
@@ -659,10 +707,11 @@ pub fn draw_sidebar(ui: &mut Ui, layout: &SidebarLayout, registry: &[CardDef], c
         }
     }
 
-    // Dragging a tab somewhere else.
+    // Dragging a tab somewhere else, or right-clicking it for its menu.
     let counts = [left_tabs.len(), right_tabs.len()];
     let icons: Vec<(&'static str, ButtonIcon)> = left_tabs.iter().chain(&right_tabs).map(|tab| (tab.id, tab.icon)).collect();
-    if let Some((tab, side, index)) = drag_tabs(ui, cx.tab_key, layout, counts, &handles, &icons) {
+    let menu = &mut |ui: &mut Ui, id| tab_menu(ui, &every_tab, id, &mut state.hidden);
+    if let Some((tab, side, index)) = drag_tabs(ui, cx.tab_key, layout, counts, &handles, &icons, menu) {
         state.move_tab(registry, cx.game, tab, side, index);
     }
 
@@ -761,15 +810,25 @@ fn drag_tabs(
     counts: [usize; 2],
     handles: &[(&'static str, Rect)],
     icons: &[(&'static str, ButtonIcon)],
+    menu: &mut dyn FnMut(&mut Ui, &'static str),
 ) -> Option<(&'static str, Side, usize)> {
     let mut dropped = None;
     let mut dragging = with_tab_state::<TabDrag, _>(ui.ctx(), tab_key, |drag| drag.0);
     for (tab, rect) in handles {
-        // Drag only: a click still picks the tab underneath.
+        // Drag only, by the primary button: a click drops the tab where it
+        // is, which picks it. Being on top, the handle hides the tab's own
+        // button from clicks, so it opens the tab's right-click menu too.
         let response = ui.interact(*rect, ui.scope_id().with(("scenario_tab_drag", tab_key, *tab)), egui::Sense::drag());
-        if response.drag_started() {
+        if response.drag_started_by(egui::PointerButton::Primary) {
             dragging = Some(tab);
         }
+        let right_clicked = response.hovered() && ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Secondary));
+        egui::Popup::menu(&response)
+            .open_memory(right_clicked.then_some(egui::SetOpenCommand::Bool(true)))
+            .at_pointer_fixed()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .style(menu_config().style)
+            .show(|ui| menu(ui, tab));
         if response.drag_stopped() && dragging == Some(tab) {
             if let Some(at) = response.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos()) {
                 dropped = drop_target(layout, counts, at).map(|(side, index)| (*tab, side, index));

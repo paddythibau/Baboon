@@ -400,6 +400,30 @@ fn tabs_move_within_a_pane_and_between_panes() {
     assert_eq!((ids(&left), ids(&right)), (vec!["alpha"], vec!["beta", "hierarchy"]));
 }
 
+/// The Windows menu and a tab's right-click menu list every tab and every
+/// card, hidden ones too, so a card unticked there can be ticked again.
+#[test]
+fn every_tab_keeps_its_hidden_cards_in_the_panes_order() {
+    let card = |id: CardId, title: &'static str| CardDef { id, title, ..ALPHA };
+    let registry = &[card(CardId::LEVEL, "Level"), LEFT, ALPHA, card(CardId::LAYERS, "Layers"), HALO4_ONLY];
+    let mut state = SidebarState::default();
+    state.set_hidden(CardId::LEVEL, true);
+    state.set_hidden(CardId::LAYERS, true);
+    assert!(state.tabs(registry, H3).iter().all(|tab| tab.id != "view"), "every View card hidden: its tab goes");
+    let every = state.every_tab(registry, H3);
+    let cards = |tab: &SidebarTab<'_>| tab.cards.iter().map(|card| card.id.0).collect::<Vec<_>>();
+    let listed: Vec<_> = every.iter().map(|tab| (tab.id, cards(tab))).collect();
+    assert_eq!(
+        listed,
+        [("hierarchy", vec!["hierarchy"]), ("view", vec!["level", "layers"]), ("alpha", vec!["alpha"])],
+        "the left pane first, the game's cards only"
+    );
+    assert_eq!(every[1].title, "View");
+    // A tab dragged to the left pane is listed with it.
+    state.move_tab(registry, H3, "alpha", Side::Left, 0);
+    assert_eq!(ids(&state.every_tab(registry, H3)), ["alpha", "hierarchy", "view"]);
+}
+
 #[test]
 fn a_pane_with_no_tabs_goes_and_one_with_several_gets_a_strip() {
     let registry = &[LEFT, ALPHA, BETA];

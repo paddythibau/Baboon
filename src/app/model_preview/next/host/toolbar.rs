@@ -359,16 +359,22 @@ fn file_menu(ui: &mut Ui, cx: &mut CardCx<'_, '_>) {
 
 /// One toggle per card the game has; the cards add their windows after it.
 fn windows_menu(ui: &mut Ui, registry: &[CardDef], cx: &mut CardCx<'_, '_>) {
-    let mut state = with_tab_state::<SidebarState, _>(&cx.ctx, cx.tab_key, |state| state.clone());
-    let before = state.clone();
-    for card in state.arranged(registry, cx.game) {
-        let mut shown = !state.is_hidden(card.id);
-        if ui.baboon_checkbox(&mut shown, card.title).changed() {
-            state.set_hidden(card.id, !shown);
-        }
+    let game = cx.game;
+    let (tabs, before) = with_tab_state::<SidebarState, _>(&cx.ctx, cx.tab_key, |state| (state.every_tab(registry, game), state.hidden.clone()));
+    let mut hidden = before.clone();
+    // Tabs of one card first, under no heading (their card is the tab),
+    // then each tab of several under its name, in the panes' order.
+    let (lone, grouped): (Vec<_>, Vec<_>) = tabs.iter().partition(|tab| tab.cards.len() == 1);
+    for tab in lone {
+        sidebar::card_checkboxes(ui, tab, &mut hidden);
     }
-    if state != before {
-        with_tab_state::<SidebarState, _>(&cx.ctx, cx.tab_key, |kept| *kept = state);
+    for tab in grouped {
+        ui.separator();
+        sidebar::menu_heading(ui, tab.title);
+        sidebar::card_checkboxes(ui, tab, &mut hidden);
+    }
+    if hidden != before {
+        with_tab_state::<SidebarState, _>(&cx.ctx, cx.tab_key, |kept| kept.hidden = hidden);
     }
 }
 
