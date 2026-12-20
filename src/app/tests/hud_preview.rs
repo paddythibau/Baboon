@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::app::loose_fixture::LooseKit;
-use crate::app::model_preview::state::ModelTagPanelTab;
+use crate::app::model_preview::state::{ModelTagPanelTab, SetupTab};
 use blam_tags::{TagFieldData, TagReferenceData, TagStructMut};
 
 /// A weapon whose HUD holds one bitmap widget, in one game.
@@ -265,9 +265,7 @@ fn the_materials_card_leaves_a_held_hud_alone() {
     loaded.hud = previews.remove(&page.weapon).unwrap().hud;
     loaded.active_tab = ModelTagPanelTab::ModelPreview;
     previews.insert(page.weapon.clone(), loaded);
-    page.h.idle(4);
-    page.h.toggle("Materials");
-    page.h.idle(4);
+    page.h.pick_setup_tab(SetupTab::Materials);
     assert!(page.h.painted.iter().any(|text| text.trim() == "None"), "on None: {:?}", page.h.painted);
     assert!(page.h.app.model.kits[0].held_documents.contains_key(&page.hud), "still held");
     assert!(page.goes_idle(), "nothing asked for every frame");
