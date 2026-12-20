@@ -11,12 +11,11 @@ pub(in crate::app) const DEFAULT_MODEL_SETUP_WIDTH: f32 = 360.0;
 pub(in crate::app) const MIN_MODEL_SETUP_WIDTH: f32 = 240.0;
 pub(in crate::app) const MAX_MODEL_SETUP_WIDTH: f32 = 1200.0;
 
-/// The Model Preview sidebar's sections, one shown at a time from its tab
-/// strip.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// The sections of the Model Preview's setup, each a tab of the page's
+/// panes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::app) enum SetupTab {
     /// A scenario's BSPs, a decorator set's cards, or the permutations.
-    #[default]
     Model,
     Materials,
     Weapons,
@@ -24,6 +23,28 @@ pub(in crate::app) enum SetupTab {
     Functions,
     /// The object's Scene Sound card.
     Sound,
+}
+
+impl SetupTab {
+    /// In the strip's order.
+    pub(in crate::app) const ALL: [Self; 6] =
+        [Self::Model, Self::Materials, Self::Weapons, Self::Effects, Self::Functions, Self::Sound];
+
+    /// The name the panes keep it by.
+    pub(in crate::app) const fn id(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Materials => "materials",
+            Self::Weapons => "weapons",
+            Self::Effects => "effects",
+            Self::Functions => "functions",
+            Self::Sound => "sound",
+        }
+    }
+
+    pub(in crate::app) fn of_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.id() == id)
+    }
 }
 
 /// Cross-frame model selection and camera state.
@@ -201,9 +222,8 @@ pub(in crate::app) struct ModelPreviewState {
     /// around what the user framed — screen-space panning made orbiting a
     /// BSP's far corner swing it offscreen.
     pub(in crate::app) focus: [f32; 3],
-    /// The sidebar's section shown, and whether it is folded to its tabs.
-    pub(in crate::app) setup_tab: SetupTab,
-    pub(in crate::app) setup_folded: bool,
+    /// Where the setup's tabs are, and which of them show.
+    pub(in crate::app) setup_grid: crate::app::ui_kit::pane_grid::GridState,
     /// The Material Editor, while the sidebar's Materials card is open: what
     /// it shows and what the pointer is over, which the viewport lights.
     pub(in crate::app) material_editor: Option<super::material_editor::MaterialEditorState>,
@@ -324,8 +344,7 @@ impl Default for ModelPreviewState {
             yaw: DEFAULT_YAW,
             pitch: DEFAULT_PITCH,
             focus: [0.0; 3],
-            setup_tab: SetupTab::Model,
-            setup_folded: false,
+            setup_grid: super::panel::new_setup_grid(),
             material_editor: None,
             material_editor_closed: None,
             material_slot: None,
@@ -589,7 +608,7 @@ impl ModelPreviewState {
             _ => None,
         };
         self.material_editor = Some(super::material_editor::MaterialEditorState { selected: first, ..Default::default() });
-        self.setup_tab = SetupTab::Materials;
+        super::panel::show_setup_tab(self, SetupTab::Materials);
     }
 
     /// [`Self::loaded_empty_for_test`], drawing a part with each of

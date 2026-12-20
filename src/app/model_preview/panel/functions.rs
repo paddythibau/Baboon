@@ -1,6 +1,6 @@
-//! The Model Setup sidebar: a card per part of the object's setup, each
-//! with a Reset in its header, and each shown only when the object has
-//! something for it. A strip of tabs picks which part shows.
+//! What is in the Model Setup tabs: a card per part of the object's setup,
+//! each with a Reset in its header, and a tab for each part the object has
+//! something for.
 
 use crate::app::editor::fields::{BoxPart, draw_resettable_card};
 use blam_sim::models::render_model_markers::ModelRegionSelection;
@@ -14,7 +14,8 @@ use super::setup::draw_scenario_setup;
 use super::variants::{draw_variant_controls, draw_variant_selector};
 use super::weapons::{carry_through_reload, draw_unit_weapon_pickers};
 use crate::app::ui_kit::ButtonIcon;
-use crate::app::ui_kit::dock::{RailIcon, RailTab};
+use crate::app::ui_kit::dock::RailIcon;
+use crate::app::ui_kit::pane_grid::{GridTab, Side};
 use eframe::egui::Ui;
 
 /// Which of the sidebar's sections the object has something for.
@@ -31,35 +32,75 @@ struct Sections {
     sound: bool,
 }
 
-impl Sections {
-    /// The tabs for the sections there are, in the strip's order.
-    fn tabs(self) -> Vec<RailTab<SetupTab>> {
-        let model = if self.decorators {
-            "Decorators"
-        } else if self.bsps && !self.permutations {
-            "Structure BSPs"
-        } else {
-            "Permutations"
+/// The setup's tabs at home: all in one pane right of the viewport.
+/// `title` and whether it is `shown` by tab.
+pub(in crate::app::model_preview) fn setup_tabs_by(of: impl Fn(SetupTab) -> (&'static str, bool)) -> [GridTab; 6] {
+    SetupTab::ALL.map(|tab| {
+        let icon = match tab {
+            SetupTab::Model => RailIcon::Tag(*b"mode"),
+            SetupTab::Materials => RailIcon::Tag(*b"rmsh"),
+            SetupTab::Weapons => RailIcon::Tag(*b"weap"),
+            SetupTab::Effects => RailIcon::Tag(*b"effe"),
+            SetupTab::Functions => RailIcon::Button(ButtonIcon::Function),
+            SetupTab::Sound => RailIcon::Tag(*b"snd!"),
         };
-        [
-            (self.bsps || self.decorators || self.permutations, SetupTab::Model, RailIcon::Tag(*b"mode"), model),
-            (self.materials, SetupTab::Materials, RailIcon::Tag(*b"rmsh"), "Materials"),
-            (self.weapons, SetupTab::Weapons, RailIcon::Tag(*b"weap"), "Weapons"),
-            (self.effects, SetupTab::Effects, RailIcon::Tag(*b"effe"), "Effects"),
-            (self.functions, SetupTab::Functions, RailIcon::Button(ButtonIcon::Function), "Object Functions"),
-            (self.sound, SetupTab::Sound, RailIcon::Tag(*b"snd!"), "Scene Sound"),
-        ]
-        .into_iter()
-        .filter(|(has, ..)| *has)
-        .map(|(_, tab, icon, name)| RailTab { tab, icon, name })
-        .collect()
-    }
+        let (title, shown) = of(tab);
+        GridTab { id: tab.id(), title, icon, home: Side::Right, shown, least_width: 0.0 }
+    })
 }
 
-/// The tab the sidebar shows: `picked` when it is one of `tabs`, else the
-/// first.
-pub(in crate::app::model_preview) fn shown_tab(tabs: &[RailTab<SetupTab>], picked: SetupTab) -> SetupTab {
-    if tabs.iter().any(|rail| rail.tab == picked) { picked } else { tabs.first().map_or(picked, |rail| rail.tab) }
+/// What the tabs of a pass draw from, read once for them all: the sections
+/// the object has, and its effects' and functions' names.
+pub(in crate::app::model_preview) struct SetupContents<'a> {
+    has: Sections,
+    events: Vec<&'a str>,
+    sliders: Vec<&'a str>,
+    shader_inputs: &'a [String],
+}
+
+impl<'a> SetupContents<'a> {
+    /// Reads `data`'s, settling the effects' events, whichever tabs show.
+    pub(in crate::app::model_preview) fn read(
+        data: &'a ModelPreviewData,
+        state: &mut ModelPreviewState,
+        shader_inputs: &'a [String],
+        // The game's materials are drawn: there is a Materials tab.
+        materials: bool,
+        // The object owns a scene sound world: there is a Scene Sound tab.
+        sound: bool,
+    ) -> Self {
+        let (events, sliders) = match data.object_functions.as_ref().filter(|_| state.game_shaders) {
+            Some(functions) => crate::app::model_preview::functions::function_names(functions, shader_inputs),
+            None => Default::default(),
+        };
+        if state.game_shaders {
+            crate::app::model_preview::functions::settle_event_effects(&events, data.geometry_id, &mut state.function_inputs);
+        }
+        let has = sections(data, state, materials, sound, !events.is_empty(), !sliders.is_empty());
+        Self { has, events, sliders, shader_inputs }
+    }
+
+    /// The setup's tabs: those the object has something for shown.
+    pub(in crate::app::model_preview) fn tabs(&self) -> [GridTab; 6] {
+        let has = self.has;
+        setup_tabs_by(|tab| match tab {
+            SetupTab::Model => {
+                let title = if has.decorators {
+                    "Decorators"
+                } else if has.bsps && !has.permutations {
+                    "Structure BSPs"
+                } else {
+                    "Permutations"
+                };
+                (title, has.bsps || has.decorators || has.permutations)
+            }
+            SetupTab::Materials => ("Materials", has.materials),
+            SetupTab::Weapons => ("Weapons", has.weapons),
+            SetupTab::Effects => ("Effects", has.effects),
+            SetupTab::Functions => ("Object Functions", has.functions),
+            SetupTab::Sound => ("Scene Sound", has.sound),
+        })
+    }
 }
 
 /// What the object has for each section, with its effects' and functions'
@@ -80,62 +121,22 @@ fn sections(data: &ModelPreviewData, state: &ModelPreviewState, materials: bool,
     }
 }
 
-/// The sidebar's tabs while it is folded, its cards undrawn. The effect
-/// events still settle, as they do with the cards drawn.
-pub(in crate::app::model_preview) fn setup_tabs(
-    data: &ModelPreviewData,
-    state: &mut ModelPreviewState,
-    materials: bool,
-    // The object owns a scene sound world: the Scene Sound tab shows.
-    sound: bool,
-) -> Vec<RailTab<SetupTab>> {
-    let (events, sliders) = match data.object_functions.as_ref().filter(|_| state.game_shaders) {
-        Some(functions) => {
-            let shader_inputs = frame::shader_input_names(data, 0);
-            let (events, sliders) = crate::app::model_preview::functions::function_names(functions, &shader_inputs);
-            crate::app::model_preview::functions::settle_event_effects(&events, data.geometry_id, &mut state.function_inputs);
-            (!events.is_empty(), !sliders.is_empty())
-        }
-        None => (false, false),
-    };
-    sections(data, state, materials, sound, events, sliders).tabs()
-}
-
-/// The sidebar's cards for `shown` (a tab's, or with `None` every one):
-/// a scenario's BSPs, the permutations (with the variant picker and
-/// `variant_actions` in its header), the materials, the weapons, and, with
-/// Game Shaders on, the effects and the object's functions. A tab the
-/// object has nothing for shows the first it has. The tabs there are.
-pub(in crate::app::model_preview) fn draw_setup_body(
+/// The cards of one `tab`: a scenario's BSPs and the permutations (with the
+/// variant picker and `variant_actions` in its header), the materials, the
+/// weapons, or, with Game Shaders on, the effects or the object's functions.
+/// Scene Sound's card is the caller's.
+pub(in crate::app::model_preview) fn draw_setup_tab(
     ui: &mut Ui,
     data: &ModelPreviewData,
     state: &mut ModelPreviewState,
-    // The game's materials are drawn: the Materials card shows.
-    materials: bool,
-    // The object owns a scene sound world: the Scene Sound tab shows (the
-    // caller draws its card).
-    sound: bool,
-    shown: Option<SetupTab>,
+    contents: &SetupContents<'_>,
+    tab: SetupTab,
     variant_actions: &mut dyn FnMut(&mut Ui, &mut ModelPreviewState),
-) -> Vec<RailTab<SetupTab>> {
+) {
     let own = crate::app::model_preview::panel::games::game_panel(data.model.game).object_controls;
-    let shader_inputs = frame::shader_input_names(data, 0);
-    let (events, sliders) = match data.object_functions.as_ref().filter(|_| state.game_shaders) {
-        Some(functions) => crate::app::model_preview::functions::function_names(functions, &shader_inputs),
-        None => Default::default(),
-    };
+    let SetupContents { has, events, sliders, shader_inputs } = contents;
     let key = data.geometry_id;
-    if state.game_shaders {
-        crate::app::model_preview::functions::settle_event_effects(&events, key, &mut state.function_inputs);
-    }
-    let has = sections(data, state, materials, sound, !events.is_empty(), !sliders.is_empty());
-    let tabs = has.tabs();
-    // A picked tab the object has nothing for (Game Shaders turned off
-    // under Effects) shows the first instead, and stays picked, to show
-    // again when it's back.
-    let shown = shown.map(|tab| shown_tab(&tabs, tab));
-    let shows = |tab: SetupTab| shown.is_none_or(|shown| shown == tab);
-    if shows(SetupTab::Model) {
+    if tab == SetupTab::Model {
         if has.bsps {
             let changed = !state.scenario_bsp_selection.is_empty();
             if setup_section(ui, "Structure BSPs", changed, |ui, part| {
@@ -161,8 +162,10 @@ pub(in crate::app::model_preview) fn draw_setup_body(
             }
         }
     }
-    draw_materials_card(ui, data, state, materials, shows(SetupTab::Materials));
-    if has.weapons && shows(SetupTab::Weapons) {
+    if has.materials && tab == SetupTab::Materials {
+        draw_materials_card(ui, state);
+    }
+    if has.weapons && tab == SetupTab::Weapons {
         let changed = weapons_changed(state) || (own.weapons.changed)(data, state);
         if setup_section(ui, "Weapons", changed, |ui, part| {
             if part == BoxPart::Body {
@@ -176,8 +179,8 @@ pub(in crate::app::model_preview) fn draw_setup_body(
             (own.weapons.reset)(data, state);
         }
     }
-    if has.effects && shows(SetupTab::Effects) {
-        let changed = held_inputs(state, key, &events)
+    if has.effects && tab == SetupTab::Effects {
+        let changed = held_inputs(state, key, events)
             || state.shield_plays.contains_key(&key)
             || (own.effects.changed)(data, state);
         let mut pressed = Vec::new();
@@ -187,7 +190,7 @@ pub(in crate::app::model_preview) fn draw_setup_body(
                 pressed = crate::app::model_preview::functions::draw_event_effects(
                     ui,
                     &mut rows,
-                    &events,
+                    events,
                     key,
                     &mut state.function_inputs,
                 );
@@ -196,7 +199,7 @@ pub(in crate::app::model_preview) fn draw_setup_body(
                 }
             }
         }) {
-            release_inputs(state, key, &events);
+            release_inputs(state, key, events);
             state.shield_plays.remove(&key);
             (own.effects.reset)(data, state);
         }
@@ -217,8 +220,8 @@ pub(in crate::app::model_preview) fn draw_setup_body(
             ui.ctx().request_repaint();
         }
     }
-    if has.functions && shows(SetupTab::Functions) {
-        let changed = held_inputs(state, key, &sliders) || (own.functions.changed)(data, state);
+    if has.functions && tab == SetupTab::Functions {
+        let changed = held_inputs(state, key, sliders) || (own.functions.changed)(data, state);
         if setup_section(ui, "Object Functions", changed, |ui, part| {
             if part != BoxPart::Body {
                 return;
@@ -236,22 +239,21 @@ pub(in crate::app::model_preview) fn draw_setup_body(
                 crate::app::model_preview::functions::draw_function_controls(
                     ui,
                     functions,
-                    &sliders,
+                    sliders,
                     key,
                     &mut state.function_inputs,
                     &values,
-                    &shader_inputs,
+                    shader_inputs,
                 );
             }
             if (own.functions.has)(data) {
                 (own.functions.draw)(ui, data, state);
             }
         }) {
-            release_inputs(state, key, &sliders);
+            release_inputs(state, key, sliders);
             (own.functions.reset)(data, state);
         }
     }
-    tabs
 }
 
 /// Whether the model names any shader.
@@ -260,23 +262,10 @@ fn names_materials(data: &ModelPreviewData) -> bool {
 }
 
 /// The Materials card: room for the Material Editor, which the tag pane
-/// draws there once its own drawing is done. Shown, the editor is open;
-/// hidden (another tab, or the sidebar folded), it lets go of the shaders
-/// it holds that have no unsaved edits. Only for a game whose materials the
-/// preview draws, and a model that names some.
-fn draw_materials_card(ui: &mut Ui, data: &ModelPreviewData, state: &mut ModelPreviewState, materials: bool, shown: bool) {
+/// draws there once its own drawing is done. Shown, the editor is open; a
+/// pass that doesn't draw it puts the editor away ([`hide_materials`]).
+fn draw_materials_card(ui: &mut Ui, state: &mut ModelPreviewState) {
     let live = ui.is_enabled();
-    if !materials || !names_materials(data) {
-        state.material_slot = None;
-        if live {
-            state.material_editor = None;
-        }
-        return;
-    }
-    if !shown {
-        hide_materials(state, live);
-        return;
-    }
     let mut slot = None;
     crate::app::editor::fields::draw_foundation_card(ui, "Materials", ("model_setup_section", "Materials"), |ui, part| {
         if part == BoxPart::Body {
@@ -295,11 +284,18 @@ fn draw_materials_card(ui: &mut Ui, data: &ModelPreviewData, state: &mut ModelPr
     }
 }
 
-/// The Material Editor put away while its card doesn't show: kept as it
-/// was, to show again when the card does.
-pub(in crate::app::model_preview) fn hide_materials(state: &mut ModelPreviewState, live: bool) {
+/// The Material Editor put away while its card doesn't show (another tab
+/// over it, or its side folded): it lets go of the shaders it holds that
+/// have no unsaved edits, and is kept as it was, to show again when the
+/// card does. An object with no materials (`has` none) keeps nothing. A page
+/// that isn't `live`, as the model loads again, keeps it as it is.
+pub(in crate::app::model_preview) fn hide_materials(state: &mut ModelPreviewState, contents: &SetupContents<'_>, live: bool) {
     state.material_slot = None;
     if !live {
+        return;
+    }
+    if !contents.has.materials {
+        state.material_editor = None;
         return;
     }
     if let Some(mut kept) = state.material_editor.take() {

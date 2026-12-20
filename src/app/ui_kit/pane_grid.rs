@@ -50,6 +50,9 @@ pub(in crate::app) struct GridTab {
     pub(in crate::app) home: Side,
     /// It has something to show: one that doesn't keeps its place.
     pub(in crate::app) shown: bool,
+    /// Its column is drawn at least this wide while the tab is the one
+    /// picked in its pane. The width the user gave the column is kept.
+    pub(in crate::app) least_width: f32,
 }
 
 /// How one column behaves.
@@ -73,6 +76,13 @@ struct Pane {
     current: Option<&'static str>,
     /// Its height against the column's other panes.
     share: f32,
+}
+
+impl Pane {
+    /// The one of `shown`, its tabs that show, that is on top.
+    fn on_top(&self, shown: &[GridTab]) -> GridTab {
+        *shown.iter().find(|tab| Some(tab.id) == self.current).unwrap_or(&shown[0])
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,6 +173,15 @@ impl GridState {
     /// Whether `side` is asked to fold on a page `page_width` wide.
     pub(in crate::app) fn folded(&self, spec: &GridSpec, side: Side, page_width: f32) -> bool {
         self.columns[side as usize].folded.unwrap_or(page_width < spec[side as usize].fold_below)
+    }
+
+    /// How wide the user left `side`'s column, its strip included.
+    pub(in crate::app) fn width(&self, side: Side) -> f32 {
+        self.columns[side as usize].width
+    }
+
+    pub(in crate::app) fn set_width(&mut self, side: Side, width: f32) {
+        self.columns[side as usize].width = width;
     }
 
     pub(in crate::app) fn set_folded(&mut self, side: Side, folded: bool) {
@@ -280,7 +299,8 @@ impl GridState {
             let (width, limits) = if folded {
                 (TAB_RAIL_WIDTH, SidebarLimits { min: TAB_RAIL_WIDTH, max: TAB_RAIL_WIDTH, ..behaviour.limits })
             } else {
-                (column.width, behaviour.limits)
+                let least = panes.iter().map(|pane| column.panes[pane.pane].on_top(&pane.tabs).least_width);
+                (least.fold(column.width, f32::max), behaviour.limits)
             };
             let split = match side {
                 Side::Left => split_left_sidebar(main, width, limits),
@@ -357,7 +377,7 @@ impl GridState {
             }
             for pane in &column.panes {
                 let held = &mut self.columns[side as usize].panes[pane.pane];
-                let was = held.current.filter(|id| pane.tabs.iter().any(|tab| tab.id == *id)).unwrap_or(pane.tabs[0].id);
+                let was = held.on_top(&pane.tabs).id;
                 let mut current = was;
                 let rail: Vec<_> = pane.tabs.iter().map(|tab| RailTab { tab: tab.id, icon: tab.icon, name: tab.title }).collect();
                 let mut folded = column.folded;
@@ -576,7 +596,7 @@ mod tests {
     ];
 
     const fn tab(id: &'static str, home: Side) -> GridTab {
-        GridTab { id, title: id, icon: RailIcon::Button(ButtonIcon::Home), home, shown: true }
+        GridTab { id, title: id, icon: RailIcon::Button(ButtonIcon::Home), home, shown: true, least_width: 0.0 }
     }
 
     const TABS: [GridTab; 4] = [tab("tree", Side::Left), tab("a", Side::Right), tab("b", Side::Right), tab("c", Side::Right)];
@@ -679,6 +699,21 @@ mod tests {
         // A column of one tab folds too.
         state.set_folded(Side::Left, true);
         assert!(state.layout(&SPEC, area(), &TABS).column(Side::Left).expect("the tree").folded);
+    }
+
+    #[test]
+    fn a_column_widens_for_the_tab_picked_in_it_and_keeps_its_own_width() {
+        let mut state = state();
+        let mut tabs = TABS;
+        tabs[2].least_width = 500.0;
+        let width = |state: &mut GridState, side| state.layout(&SPEC, area(), &tabs).column(side).expect("the column").rect.width();
+        assert_eq!(width(&mut state, Side::Right), 320.0, "another tab is picked");
+        state.show(&tabs, "b", &SPEC, 1400.0);
+        assert_eq!(width(&mut state, Side::Right), 500.0);
+        assert_eq!(state.width(Side::Right), 320.0, "the user's own is kept");
+        // Moved, it widens the column it is in.
+        state.move_tab(&tabs, "b", TabDrop::Into { side: Side::Left, pane: 0, index: 0 });
+        assert_eq!((width(&mut state, Side::Left), width(&mut state, Side::Right)), (500.0, 320.0));
     }
 
     #[test]

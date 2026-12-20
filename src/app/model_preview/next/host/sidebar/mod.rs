@@ -387,7 +387,7 @@ impl SidebarState {
             .iter()
             .map(|tab| {
                 let shown = tab.cards.iter().any(|card| !self.is_hidden(card.id));
-                GridTab { id: tab.id, title: tab.title, icon: RailIcon::Button(tab.icon), home: home(tab), shown }
+                GridTab { id: tab.id, title: tab.title, icon: RailIcon::Button(tab.icon), home: home(tab), shown, least_width: 0.0 }
             })
             .collect()
     }

@@ -4,6 +4,7 @@ use crate::app::ui_kit::style::{
     bold_font, foundation_block_text, foundation_group_bg, foundation_group_edge,
     foundation_section_bar,
 };
+use crate::app::ui_kit::pane_grid::Side;
 use super::layout::{PREVIEW_HEADER_HEIGHT, PanelRects, in_rect};
 use eframe::egui;
 use eframe::egui::{RichText, Sense, Stroke, Ui, Vec2};
@@ -41,7 +42,7 @@ pub(in crate::app::model_preview) fn draw_loading_section_body(ui: &mut Ui, heig
     crate::app::shell::loading::paint_loading_rings(ui, rect);
 }
 
-/// Draw the panel's cards, and loading rings where the sidebar's will be,
+/// Draw the panel's cards, and loading rings where the setup's panes will be,
 /// before any model parsing begins. The post-pane worker hook starts the
 /// actual build after this frame, so a tab switch never has to wait for a
 /// complex render model or BSP to be walked.
@@ -49,11 +50,15 @@ pub(in crate::app::model_preview) fn draw_model_preview_loading_shells(
     ui: &mut Ui,
     rects: &PanelRects,
 ) {
-    in_rect(ui, rects.setup, "model_setup_loading", |ui| {
-        draw_loading_section_body(ui, rects.setup.height());
-    });
+    for side in [Side::Left, Side::Right] {
+        if let Some(column) = rects.setup.column(side) {
+            in_rect(ui, column.rect, &format!("model_setup_loading_{side:?}"), |ui| {
+                draw_loading_section_body(ui, column.rect.height());
+            });
+        }
+    }
     let cards = [
-        (rects.preview, MODEL_PREVIEW_TITLE, PREVIEW_HEADER_HEIGHT),
+        (rects.setup.main, MODEL_PREVIEW_TITLE, PREVIEW_HEADER_HEIGHT),
         (
             rects.animation,
             "Animation Player",

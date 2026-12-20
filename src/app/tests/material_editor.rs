@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::ui_kit::pane_grid::Side;
 use crate::app::tests::typed_edits::press_key;
 
 /// The Material Editor always shows a shader Simplified, with no tabs to
@@ -44,7 +45,7 @@ fn clicking_the_sidebars_strip_changes_folds_and_opens_it() {
     let id = h.app.model.kits[h.app.model.active].id;
     h.idle(4);
     let shows = |h: &Harness, card: &str| h.painted.iter().any(|text| text.trim() == card);
-    let folded = |h: &Harness| h.app.views[id].caches.model_previews[&model].setup_folded;
+    let folded = |h: &Harness| crate::app::model_preview::setup_folded(&h.app.views[id].caches.model_previews[&model], Side::Right);
     h.click_rail("Permutations");
     assert!(shows(&h, "Permutations") && !shows(&h, "Materials"), "{:?}", h.painted);
     h.click_rail("Materials");
@@ -53,6 +54,59 @@ fn clicking_the_sidebars_strip_changes_folds_and_opens_it() {
     assert!(folded(&h) && !shows(&h, "Materials"), "{:?}", h.painted);
     h.click_rail("Permutations");
     assert!(!folded(&h) && shows(&h, "Permutations"), "{:?}", h.painted);
+}
+
+/// A setup tab dragged to the viewport's left edge gets a side of its own
+/// there, beside the one it left, both showing at once; the saved width
+/// stays the right side's. A shader picked there widens the left side, and
+/// folding it away lets the shader go. Reset layout puts the tab back.
+#[test]
+fn a_setup_tab_drags_to_a_left_side_and_back() {
+    let mut h = Harness::new();
+    let (_kit, model) = switch_card(&mut h, "setup_left_side", "objects\\smoke.render_model", &[(b"rmsh", "shaders\\smoke")]);
+    h.app.model.prefs.model_setup_width = crate::app::model_preview::DEFAULT_MODEL_SETUP_WIDTH;
+    let id = h.app.model.kits[h.app.model.active].id;
+    h.idle(4);
+    let title = |h: &Harness, card: &str| h.painted_rects.iter().find(|(text, _)| text.trim() == card).map(|(_, rect)| *rect);
+    let tab = |h: &Harness, tip: &str| {
+        let id = crate::app::ui_kit::dock::rail_button_id(tip);
+        h.ctx.data(|data| data.get_temp::<egui::Rect>(id)).unwrap_or_else(|| panic!("no {tip:?} on the strip")).center()
+    };
+    let editing = |h: &Harness| h.app.views[id].caches.model_previews[&model].material_editor.is_some();
+    assert!(title(&h, "Permutations").is_none(), "Materials' pane shows it alone");
+    let viewport = h.painted_rects.iter().find(|(text, _)| text.trim() == "Refresh Model").map(|(_, rect)| *rect).expect("the header");
+
+    let from = tab(&h, "Materials");
+    let width = h.app.model.prefs.model_setup_width;
+    // The viewport's left edge: past the folders beside the page.
+    let left = h.painted_rects.iter().find(|(text, _)| text.trim() == "Animation Player").map(|(_, rect)| rect.left()).expect("the player");
+    h.drag(from, egui::vec2(left + 20.0 - from.x, 300.0));
+    let (materials, permutations) = (title(&h, "Materials").expect("on the left"), title(&h, "Permutations").expect("on the right"));
+    assert!(materials.right() < permutations.left(), "{materials:?} left of {permutations:?}");
+    assert!(materials.left() < viewport.left(), "{materials:?} left of the viewport");
+    assert!(editing(&h), "still open");
+    assert_eq!(h.app.model.prefs.model_setup_width, width, "the right side's width is kept");
+
+    // Folding the right side leaves the left as it is, and its own folds it.
+    let folded = |h: &Harness, side| crate::app::model_preview::setup_folded(&h.app.views[id].caches.model_previews[&model], side);
+    // Its strip's own top button, level with its card's title: both sides'
+    // have the same name.
+    h.click_at(egui::pos2(tab(&h, "Materials").x, materials.center().y - 2.0));
+    h.idle(4);
+    assert!(folded(&h, Side::Left) && !folded(&h, Side::Right));
+    assert!(!editing(&h), "put away with its side");
+    h.click_rail("Materials");
+    assert!(!folded(&h, Side::Left) && editing(&h), "opened again");
+
+    let at = tab(&h, "Materials");
+    h.frame(vec![pointer_at(at)]);
+    for pressed in [true, false] {
+        h.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+    h.idle(4);
+    h.click("Reset layout", 0);
+    h.idle(4);
+    assert!(title(&h, "Permutations").is_some() && title(&h, "Materials").is_none(), "one pane again: {:?}", h.painted);
 }
 
 /// The Material Editor is the sidebar's Materials card, on a tab of its
@@ -149,7 +203,7 @@ fn the_materials_card_fits_a_narrow_sidebar() {
         &[(b"rmsh", "shaders\\smoke")],
     );
     state.material_editor = Some(Default::default());
-    state.setup_tab = crate::app::model_preview::state::SetupTab::Materials;
+    crate::app::model_preview::show_setup_tab(&mut state, crate::app::model_preview::state::SetupTab::Materials);
     h.app.views[id].caches.model_previews.insert(model, state);
     h.idle(4);
     let header = h.painted_rects.iter().find(|(text, _)| text.trim() == "Materials").map(|(_, rect)| *rect).unwrap();

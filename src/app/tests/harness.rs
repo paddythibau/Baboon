@@ -403,8 +403,7 @@ impl Harness {
         let ids: Vec<_> = self.app.model.kits.iter().map(|kit| kit.id).collect();
         for id in ids {
             for state in self.app.views[id].caches.model_previews.values_mut() {
-                state.setup_tab = tab;
-                state.setup_folded = false;
+                crate::app::model_preview::show_setup_tab(state, tab);
             }
         }
         self.idle(4);

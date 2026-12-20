@@ -439,6 +439,9 @@ fn app_shots_of_the_compare_view() {
 /// `BLAM_TEST_H2EK` naming the kit's tags. With `BABOON_SHOT_CLICK` as
 /// `x,y`, it then clicks there (the Other menu, say) and saves
 /// `model_light_clicked.png`.
+/// `BABOON_SHOT_DRAG` (`x,y,x,y`, several
+/// split by `;`) drags first, as a setup tab to another pane, and saves
+/// `model_light_dragged.png`.
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 #[ignore = "writes screenshots for a person to look at; run with BABOON_APP_SHOTS"]
@@ -566,6 +569,17 @@ fn app_shots_of_the_model_preview() {
             std::thread::sleep(Duration::from_millis(10));
         }
         h.shoot(&dir.join(format!("model_{theme}_clip.png")));
+    }
+    if let Ok(drags) = std::env::var("BABOON_SHOT_DRAG") {
+        for drag in drags.split(';') {
+            let parts: Vec<f32> = drag.split(',').map(|part| part.trim().parse().unwrap()).collect();
+            h.drag(egui::pos2(parts[0], parts[1]), egui::vec2(parts[2] - parts[0], parts[3] - parts[1]));
+        }
+        for _ in 0..20 {
+            h.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.shoot(&dir.join(format!("model_{theme}_dragged.png")));
     }
     let Ok(click) = std::env::var("BABOON_SHOT_CLICK") else {
         return;
