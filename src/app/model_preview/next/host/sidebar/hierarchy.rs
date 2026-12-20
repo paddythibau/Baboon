@@ -716,6 +716,8 @@ fn draw_single(
     // A folder row's menu: what it asked for.
     let mut folder_action: Option<(FolderAction, Option<usize>)> = None;
     let mut clicked: Option<(SubjectRef, egui::Modifiers, bool)> = None;
+    // An objective's or a task's row: shown in the AI Objectives window.
+    let mut show_objective: Option<(usize, Option<usize>)> = None;
     let mut move_to: Option<(SubjectRef, Option<usize>)> = None;
     // One list needs no box around it: it takes the room the border and
     // margin would.
@@ -837,6 +839,12 @@ fn draw_single(
                             Some(tag) => response.on_hover_text(format!("Lives in {tag}: open it to edit")),
                             None => response,
                         };
+                        if let (None, Some(objective)) = (entry.subject, objective_row(node.key, entry.position)) {
+                            if response.on_hover_text("Edit it in the AI Objectives window").clicked() {
+                                show_objective = Some(objective);
+                            }
+                            continue;
+                        }
                         if let Some(subject) = entry.subject {
                             if response.double_clicked() {
                                 clicked = Some((subject, ui.input(|input| input.modifiers), true));
@@ -857,6 +865,9 @@ fn draw_single(
             ui.label(egui::RichText::new(format!("Instances Selected: {}", selection.len())).weak());
         });
     });
+    if let Some((objective, task)) = show_objective {
+        super::ai_objectives::show(&cx.ctx, cx.tab_key, objective, task);
+    }
     apply_list_actions(cx, game, selection, state, move_to, clicked, &folder_menu);
     if let Some((action, folder)) = folder_action {
         start_folder_action(cx, game, selection, &folder_menu, action, folder);
@@ -1053,6 +1064,18 @@ fn hierarchy_box(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui)
             ui.set_max_height(inner);
             add(ui);
         });
+}
+
+/// The objective (and task) a row of the Objectives node (`aiob`) or of its
+/// tasks (`tsk0`) names, by where it sits.
+fn objective_row(node: &str, position: Option<ElementPath>) -> Option<(usize, Option<usize>)> {
+    let at = position?;
+    let at = at.as_slice();
+    match (node, at) {
+        ("aiob", [objective]) => Some((*objective as usize, None)),
+        ("tsk0", [objective, task]) => Some((*objective as usize, Some(*task as usize))),
+        _ => None,
+    }
 }
 
 /// One tree node and, if open, its children: laid out as the tag browser's
@@ -1270,6 +1293,8 @@ fn draw_instances(ui: &mut egui::Ui, cx: &mut CardCx<'_, '_>, game: GameId, list
         area = area.vertical_scroll_offset((top - list_height * 0.5).max(0.0));
     }
     let mut clicked: Option<(SubjectRef, egui::Modifiers, bool)> = None;
+    // An objective's or a task's row: shown in the AI Objectives window.
+    let mut show_objective: Option<(usize, Option<usize>)> = None;
     // A row's context menu moves it (or the selection it is in) into a
     // folder (P3-E).
     let folder_menu: Vec<FolderInfo> = if root.field(FOLDERS_BLOCK).is_some() { document_folders(root) } else { Vec::new() };
@@ -1293,7 +1318,17 @@ fn draw_instances(ui: &mut egui::Ui, cx: &mut CardCx<'_, '_>, game: GameId, list
                         Some(tag) => response.on_hover_text(format!("Lives in {tag}: open it to edit")),
                         None => response,
                     };
-                    let response = if entry.subject.is_none() { response.on_hover_text("Not selectable in the view yet") } else { response };
+                    let objective = objective_row(row.key, entry.position);
+                    let response = match (entry.subject, objective) {
+                        (None, Some(_)) => response.on_hover_text("Edit it in the AI Objectives window"),
+                        (None, None) => response.on_hover_text("Not selectable in the view yet"),
+                        _ => response,
+                    };
+                    if let (None, Some((objective, task))) = (entry.subject, objective)
+                        && response.clicked()
+                    {
+                        show_objective = Some((objective, task));
+                    }
                     if let Some(subject) = entry.subject {
                         if response.double_clicked() {
                             clicked = Some((subject, ui.input(|input| input.modifiers), true));
@@ -1309,6 +1344,9 @@ fn draw_instances(ui: &mut egui::Ui, cx: &mut CardCx<'_, '_>, game: GameId, list
         }
         });
     });
+    if let Some((objective, task)) = show_objective {
+        super::ai_objectives::show(&cx.ctx, cx.tab_key, objective, task);
+    }
     apply_list_actions(cx, game, selection, state, move_to, clicked, &folder_menu);
 }
 

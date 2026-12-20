@@ -573,6 +573,7 @@ pub(in crate::app) fn draw_tag_body(
         ops: &mut ops,
         out: &mut outputs,
         sound: SoundContext {
+            pose_documents: model_preview_unsaved_edits.then_some(&cx.model.kits[kit_index].parsed_tags),
             volume: sound_volume,
             speed: sound_speed,
             playback: sound_playback,
@@ -608,6 +609,7 @@ pub(in crate::app) fn draw_tag_body(
                     generation: find.occurrences.generation(),
                     active: find.active,
                 }),
+            reveal_task_areas: false,
         },
         hud_message_usage,
         string_editor_tag: source.map(|source| crate::app::editor::fields::string_editors::EditedTag {
@@ -652,6 +654,23 @@ pub(in crate::app) fn draw_tag_body(
             local_model_preview = ModelPreviewState::default();
             &mut local_model_preview
         };
+        // A HUD page's weapon, from the kit's reference index: looked up
+        // once a page, never by walking the kit.
+        if crate::app::model_preview::hud::has_hud_preview(entry.group_tag, game)
+            && model_preview.hud.open
+            && model_preview.hud.wants_page_weapon(&entry.display_path)
+        {
+            let weapons = source.and_then(|source| source.reverse_dependencies.as_ref()).map(|index| {
+                index
+                    .dependents_for(entry.group_tag, &crate::app::model_preview::hud::tag_path_key(&entry.display_path))
+                    .iter()
+                    .filter_map(|referrer| kit.entry_for_key(referrer))
+                    .filter(|referrer| referrer.group_tag == u32::from_be_bytes(*b"weap"))
+                    .map(|referrer| referrer.display_path.clone())
+                    .collect()
+            });
+            model_preview.hud.offer_page_weapons(&entry.display_path, weapons);
+        }
         // One projection for every pane, as the bitmap view settings are:
         // applied going in, and a toggle in this pane written back.
         model_preview.perspective = model_preview_perspective;
@@ -672,6 +691,8 @@ pub(in crate::app) fn draw_tag_body(
         // The Material Editor draws a shader in the Model Preview's sidebar,
         // always Simplified, and leaves the shader pages' choice alone.
         let own_pane = live_preview.is_none();
+        let objectives_page = crate::app::editor::objectives::supports(entry.group_tag, source.and_then(|source| source.game))
+            .then(|| view.caches.objectives.entry(key.clone()).or_default());
         let shader_grid_classic = edit_context.shader_grid_classic;
         if !own_pane {
             edit_context.shader_grid_classic = false;
@@ -700,8 +721,7 @@ pub(in crate::app) fn draw_tag_body(
                     source: source.map(|source| &source.source),
                     source_game: source.and_then(|source| source.game),
                 },
-                model_preview,
-                &mut model_setup_width,
+                GroupPages { model_preview, model_setup_width: &mut model_setup_width, objectives: objectives_page },
                 TagPageMode { expert_mode: cx.model.prefs.expert_mode, own_pane },
                 &mut edit_context,
             );
@@ -902,12 +922,12 @@ pub(in crate::app) fn draw_tag_body(
     // step, after the pane's own ops; refused if those changed the blocks.
     let labelled: Vec<EditorCommand> = labelled_steps
         .into_iter()
-        .map(|(label, ops)| EditorCommand::ApplyPopupOps {
-            opened_from: Some(kit_id),
-            opened_at: Some(layout_stamp),
-            tag_key: key.clone(),
-            label,
-            ops,
+        .map(|(label, ops, deleted)| {
+            if deleted.is_empty() {
+                EditorCommand::ApplyPopupOps { opened_from: Some(kit_id), opened_at: Some(layout_stamp), tag_key: key.clone(), label, ops }
+            } else {
+                EditorCommand::ApplyScenarioOps { kit: kit_id, opened_at: layout_stamp, tag_key: key.clone(), label, ops, deleted }
+            }
         })
         .chain(labelled_steps_elsewhere.into_iter().map(|step| EditorCommand::ApplyPopupOps {
             opened_from: Some(kit_id),

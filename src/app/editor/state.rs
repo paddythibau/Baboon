@@ -677,6 +677,9 @@ pub(in crate::app) fn field_widget_id(
 /// it stands (read once a pane), the language and Campaign Evolved media they
 /// play from, and where their Play/Stop requests go. Only the players read it.
 pub(in crate::app) struct SoundContext<'a> {
+    /// Loose input documents available to the level's sound plan when
+    /// Show Unsaved Edits is enabled. Only pose dependencies are used.
+    pub(in crate::app) pose_documents: Option<&'a std::collections::HashMap<String, crate::core::document::TagDocument>>,
     /// Current playback volume (linear: 1.0 is as recorded, up to the audio
     /// layer's limit of 10), for the sound-player slider.
     pub(in crate::app) volume: f32,
@@ -719,6 +722,7 @@ impl<'a> SoundContext<'a> {
     /// requests go to `requests`.
     pub(in crate::app) fn idle(requests: super::audio::SoundRequests<'a>) -> Self {
         Self {
+            pose_documents: None,
             volume: 1.0,
             speed: 1.0,
             playback: None,
@@ -783,7 +787,11 @@ pub(in crate::app) struct EditOutputs {
     pub(in crate::app) string_row_request: Option<super::string_row_clipboard::RowRequest>,
     /// Edits the scenario tab built as whole actions (P3-B): each is one
     /// undo step with its label, applied after the pane's own ops.
-    pub(in crate::app) labelled_steps: Vec<(&'static str, DeferredOps)>,
+    pub(in crate::app) labelled_steps: Vec<(
+        &'static str,
+        DeferredOps,
+        Vec<blam_sim::scenario::scenario_subjects::SubjectRef>,
+    )>,
     /// The scenario tab's steps in other open documents (a resource tag
     /// holding the moved placement): each one undo step in that document,
     /// refused if its blocks changed shape since `opened_at`.
@@ -842,6 +850,11 @@ pub(in crate::app) struct RowsView<'a> {
     /// Find's matches, marked along the pane's scroll bar while its box
     /// holds text (not while it filters the fields).
     pub(in crate::app) find_marks: Option<FindScrollMarks<'a>>,
+    /// Show and edit the task-area fields the definitions hide (Reach's
+    /// `zone_set_block_struct` zone and area), as Sapien's objectives frame
+    /// manages them. Set only by the objectives editor's task panel; Tag
+    /// Fields follows the definitions (shown in expert mode).
+    pub(in crate::app) reveal_task_areas: bool,
 }
 
 impl Default for RowsView<'_> {
@@ -855,6 +868,7 @@ impl Default for RowsView<'_> {
             nested_default: NestedDefault::default(),
             heights: None,
             find_marks: None,
+            reveal_task_areas: false,
         }
     }
 }
@@ -1493,6 +1507,7 @@ impl FieldEditContext<'_> {
             model_variant_ops,
             function_data_ops,
             string_list_ops,
+            objective_ops,
             index_targets: _,
         } = ops;
         // Function-data writes come only from the function popup, never from
@@ -1505,6 +1520,7 @@ impl FieldEditContext<'_> {
         self.ops.h2_shader_param_ops.extend(h2_shader_param_ops);
         self.ops.model_variant_ops.extend(model_variant_ops);
         self.ops.string_list_ops.extend(string_list_ops);
+        self.ops.objective_ops.extend(objective_ops);
     }
 
     /// The key a field's text buffers and drafts are kept under: this tag's

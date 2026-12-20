@@ -10,11 +10,55 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
-use blam_render::main::main_game::{LevelLoadResult, LevelRequest, load_level_through};
+use blam_render::main::main_game::{LevelLoadResult, LevelRequest, load_level_through_refresh};
 use blam_sim::objects::object_placement::CreationOptions;
+use blam_sim::scenario::scenario_edit_sync::OdstPlacementRefresh;
+use blam_sim::scenario::scenario_resources::{RESOURCE_TYPES, resource_references};
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
+use blam_sim::tag_files::{normalize_tag_path, reference_group_name};
 use blam_tags::TagFile;
+use blam_tags::game::GameId;
 use eframe::egui;
+
+use crate::app::editor::shader::{OpenDocument, OpenTags};
+
+/// Snapshot the open resource tags named by the authored scenario before
+/// there is a loaded level (and thus no merge log). Unopened tags still
+/// come from disk on the load worker.
+pub(in crate::app::model_preview::next) fn initial_resource_documents(
+    open: Option<&dyn OpenTags>,
+    scenario: &TagFile,
+    game: GameId,
+) -> Vec<(String, String, TagFile)> {
+    referenced_resource_documents(open, scenario, game).into_iter()
+        .map(|(group, path, document)| (group, path, document.tag.clone()))
+        .collect()
+}
+
+/// Resolve only the authored scenario's references, without copying the
+/// documents. The initial worker and the in-flight edit recorder use this
+/// same list before there is a merge log.
+pub(in crate::app::model_preview::next) fn referenced_resource_documents<'a>(
+    open: Option<&'a dyn OpenTags>,
+    scenario: &TagFile,
+    game: GameId,
+) -> Vec<(String, String, OpenDocument<'a>)> {
+    let Some(open) = open else { return Vec::new() };
+    let mut seen = std::collections::HashSet::new();
+    resource_references(scenario.root(), game)
+        .into_iter()
+        .filter_map(|(reference, _)| {
+            let group = reference_group_name(&reference);
+            if !RESOURCE_TYPES.iter().any(|kind| kind.group == group)
+                || !seen.insert((group, normalize_tag_path(&reference.path)))
+            {
+                return None;
+            }
+            let document = open.open_document(group, &reference.path)?;
+            Some((group.to_owned(), reference.path, document))
+        })
+        .collect()
+}
 
 /// A load in flight. Dropped (its tab closed, or another load replaced
 /// it), the load stops at its next step and its result is dropped on the
@@ -56,13 +100,19 @@ fn level_reflection_only() -> bool {
 /// editor's copies of other tags, `(group, path, tag)` (the scenario's open
 /// resource tags, unsaved edits and all), read instead of their files.
 /// Stops with `LOAD_CANCELLED` at the next step after `cancel` is set.
-pub fn load_level_cancellable_with(request: LevelRequest, creation: &CreationOptions, cancel: &std::sync::atomic::AtomicBool, documents: Vec<(String, String, TagFile)>) -> LevelLoadResult {
+pub fn load_level_cancellable_with(
+    request: LevelRequest,
+    creation: &CreationOptions,
+    cancel: &std::sync::atomic::AtomicBool,
+    documents: Vec<(String, String, TagFile)>,
+    refresh: Option<&OdstPlacementRefresh>,
+) -> LevelLoadResult {
     crate::core::source::store::scope(|| {
         let mut provider = crate::core::source::store::loose_tags(&request.tags_root, request.game, &request.definitions_root);
         for (group, path, tag) in documents {
             provider = provider.with_document(&group, &path, tag);
         }
-        load_level_through(request, creation, cancel, provider, level_reflection_only())
+        load_level_through_refresh(request, creation, cancel, provider, level_reflection_only(), refresh)
     })
 }
 
@@ -70,12 +120,18 @@ pub fn load_level_cancellable_with(request: LevelRequest, creation: &CreationOpt
 /// test `load_level` reads the kit folder directly).
 #[cfg(test)]
 pub fn load_level_in_store(request: LevelRequest) -> LevelLoadResult {
-    load_level_cancellable_with(request, &CreationOptions::default(), &std::sync::atomic::AtomicBool::new(false), Vec::new())
+    load_level_cancellable_with(request, &CreationOptions::default(), &std::sync::atomic::AtomicBool::new(false), Vec::new(), None)
 }
 
 /// [`load_level_job_with`], reading the editor's copies of other tags
 /// ([`load_level_cancellable_with`]).
-pub fn load_level_job_with_documents(ctx: &egui::Context, request: LevelRequest, creation: CreationOptions, documents: Vec<(String, String, TagFile)>) -> LevelJob {
+pub fn load_level_job_with_documents(
+    ctx: &egui::Context,
+    request: LevelRequest,
+    creation: CreationOptions,
+    documents: Vec<(String, String, TagFile)>,
+    refresh: Option<OdstPlacementRefresh>,
+) -> LevelJob {
     let (tx, rx) = std::sync::mpsc::channel();
     let selection = request.selection;
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -83,11 +139,17 @@ pub fn load_level_job_with_documents(ctx: &egui::Context, request: LevelRequest,
     crate::app::shell::spawn_worker(
         &tx,
         ctx,
-        move || load_level_cancellable_with(request, &creation, &stop, documents),
+        move || load_level_cancellable_with(request, &creation, &stop, documents, refresh.as_ref()),
         |panic| Err(format!("the level load panicked: {panic}")),
     );
     LevelJob { rx: Mutex::new(rx), selection, cancel }
 }
+
+/// The shader translation cache's switch is process-wide: every test that
+/// turns it off holds this for its whole run, so a test measuring the memo
+/// never sees it off.
+#[cfg(test)]
+pub(crate) static TRANSLATION_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -96,6 +158,109 @@ mod tests {
     use blam_render::main::main_game::{LOAD_CANCELLED, LoadedLevel, load_level, load_level_cancellable, load_level_memoized};
     use blam_tags::game::GameId;
     use std::time::{Duration, Instant};
+
+    use blam_tags::{TagFieldData, TagReferenceData, math::RealPoint3d};
+    use crate::app::editor::shader::OpenDocuments;
+    use crate::app::loose_fixture::{LooseKit, definition, group_tag};
+    use crate::core::document::TagDocument;
+
+    const ODST: &str = "halo3odst_mcc";
+    const EFFECT_RESOURCE: &str = "scenario_effect_scenery_resource";
+    const EFFECT_POSITION: &str = "effect_scenerys[0]/object data/position";
+
+    fn add_row(tag: &mut TagFile, path: &str) {
+        tag.root_mut()
+            .field_path_mut(path).unwrap()
+            .as_block_mut().unwrap()
+            .add_element();
+    }
+
+    fn set_reference(tag: &mut TagFile, field: &str, group: &str, path: &str) {
+        tag.root_mut().field_path_mut(field).unwrap()
+            .set(TagFieldData::TagReference(TagReferenceData {
+                group_tag_and_name: Some((group_tag(ODST, group), path.to_owned())),
+            }))
+            .unwrap();
+    }
+
+    fn odst_effect_scenario(path: &str) -> TagFile {
+        let mut scenario = TagFile::new(definition(ODST, "scenario")).unwrap();
+        add_row(&mut scenario, "scenario resources");
+        add_row(&mut scenario, "scenario resources[0]/new split resources");
+        set_reference(
+            &mut scenario,
+            "scenario resources[0]/new split resources[0]/effect scenery",
+            EFFECT_RESOURCE,
+            path,
+        );
+        scenario
+    }
+
+    #[test]
+    fn first_odst_load_uses_the_dirty_startup_effect_pose() {
+        let kit = LooseKit::new("initial-odst-resource", ODST);
+        let scenario = odst_effect_scenario(r"resources\linked");
+        let disk_position = RealPoint3d { x: 1.0, y: 2.0, z: 3.0 };
+        let dirty_position = RealPoint3d { x: 100_000.0, y: 0.0, z: 0.0 };
+        let set_position = |tag: &mut TagFile, position| {
+            tag.root_mut().field_path_mut(EFFECT_POSITION).unwrap()
+                .set(TagFieldData::RealPoint3d(position)).unwrap();
+        };
+        kit.write_mcc("resources/linked", EFFECT_RESOURCE, |resource| {
+            add_row(resource, "effect_scenery palette");
+            set_reference(resource, "effect_scenery palette[0]/name", "effect_scenery", "ambient");
+            add_row(resource, "effect_scenerys");
+            resource.root_mut().field_path_mut("effect_scenerys[0]/type").unwrap()
+                .set(TagFieldData::ShortBlockIndex(0)).unwrap();
+            resource.root_mut().field_path_mut("effect_scenerys[0]/object data/placement flags").unwrap()
+                .flag_mut("startup").expect("ODST startup placement").set(true).unwrap();
+            set_position(resource, disk_position);
+        });
+        let definitions_root = crate::core::bundled::locate_definitions_root();
+        let game = kit.game_id();
+        let tags = crate::core::source::store::loose_tags(&kit.root, game, &definitions_root);
+        let mut dirty = tags.read_tag(EFFECT_RESOURCE, r"resources\linked").unwrap();
+        set_position(&mut dirty, dirty_position);
+        let key = kit.key(&format!("resources/linked.{EFFECT_RESOURCE}"));
+        let documents = [(key, TagDocument::modified(dirty))].into();
+        let open = OpenDocuments { documents: &documents, root: &kit.root };
+        let request = LevelRequest {
+            host: crate::app::model_preview::load::render_host::render_host(),
+            tags_root: kit.root.clone(),
+            kit_root: None,
+            game,
+            definitions_root,
+            scenario: "scene".to_owned(),
+            document: Some(scenario.clone()),
+            selection: None,
+        };
+        let creation = CreationOptions::default();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        for (open, expected) in [(None, disk_position), (Some(&open as &dyn OpenTags), dirty_position)] {
+            let snapshots = initial_resource_documents(open, &scenario, game);
+            let loaded = load_level_cancellable_with(request.clone(), &creation, &cancel, snapshots, None).unwrap();
+            let [object] = loaded.level.objects.as_slice() else { panic!("expected one startup effect") };
+            assert_eq!(loaded.level.scenario.placements[object.placement as usize].position, expected);
+        }
+    }
+
+    #[test]
+    fn initial_resource_snapshots_exclude_unreferenced_open_tags() {
+        let kit = LooseKit::new("initial-odst-resource-filter", ODST);
+        let scenario = odst_effect_scenario(r"resources\linked");
+        let documents = ["resources/linked", "resources/unrelated"].map(|path| {
+            let tag = TagFile::new(definition(ODST, EFFECT_RESOURCE)).unwrap();
+            let file = format!("{path}.{EFFECT_RESOURCE}");
+            kit.write_tag(&file, &tag);
+            (kit.key(&file), TagDocument::modified(tag))
+        }).into();
+        let open = OpenDocuments { documents: &documents, root: &kit.root };
+
+        let snapshots = initial_resource_documents(Some(&open), &scenario, kit.game_id());
+        let [(group, path, _)] = snapshots.as_slice() else { panic!("expected exactly the linked resource") };
+        assert_eq!(group, EFFECT_RESOURCE);
+        assert_eq!(normalize_tag_path(path), r"resources\linked");
+    }
 
     /// A cancelled load stops before reading anything; the control, the
     /// same request not cancelled, goes on to read (and fails on its
@@ -430,7 +595,7 @@ mod tests {
         use blam_render::render::views::render_view::{LevelFrame, ViewCallback, ViewportResources};
         use crate::app::model_preview::next::host::viewport::OrbitCamera;
         use blam_render::render::render_debug_structure::DebugColour;
-use blam_render::render::render_visibility::visible_level;
+        use blam_render::render::render_visibility::visible_level;
         use blam_render::render::render_structure::starting_camera;
         use crate::app::model_preview::next::overlay::occlusion;
         use blam_render::render::render_debug_label_occlusion::ProbeRequest;
@@ -487,14 +652,9 @@ use blam_render::render::render_visibility::visible_level;
             })
             .collect();
         let view_id = |i: usize| 100 + i as u64;
-        // Each level's scene at its moment, drawn in its place once the
-        // pictures are compared: a level drawn with an override does not
-        // step Halo 3's exposure meter (`ViewportResources::prepare`), so
-        // the exposure it settled at is held. Metered, the meter moves every
-        // frame (`ExposureMeter::update` blends toward its target without
-        // ever arriving, and how many read-backs have landed differs frame
-        // to frame), so one view drawn alone twice is two pictures: the
-        // game's adaptation, not a leak between views.
+        // Draw a copy at the same moment during comparison, as a live
+        // scene patch does. An override can still contain a complete game
+        // frame and meter. Fix the camera's exposure explicitly below.
         let held: Vec<Arc<blam_render::render::render_scene::Scene>> =
             parts.iter().map(|(loaded, ..)| Arc::new(blam_render::render::render::scene_at(&loaded.scene.scene, 0.0))).collect();
         let call = |i: usize, frame_nr: u64, metered: bool| {
@@ -556,6 +716,14 @@ use blam_render::render::render_visibility::visible_level;
         }
         let held_exposure = metered(&levels);
         println!("metered exposure (stops) once warm: {held_exposure:?}");
+        let halo3 = levels[1].scene.halo3.as_ref().expect("the Jungle view");
+        let mut fx = halo3.state.view().camera_fx;
+        assert!(fx.exposure.auto && held_exposure[1].is_some(), "the warm phase must meter the live view");
+        let stops = fx.stops();
+        fx.exposure.stops = stops;
+        fx.exposure.auto = false;
+        halo3.state.set_camera_fx(fx);
+        assert_eq!(halo3.state.view().camera_fx.stops(), stops);
         // Then the exposure held: each alone until its picture is still,
         // the picture drawn alone.
         let mut alone = Vec::new();
@@ -594,6 +762,7 @@ use blam_render::render::render_visibility::visible_level;
             }
         }
         assert_eq!(metered(&levels), held_exposure, "the held phase stepped no meter");
+        assert_eq!(halo3.state.view().camera_fx.stops(), stops, "the same exposure was used for both orders");
     }
 
     /// Guardian's level for the Halo 3 tests, or `None` (the kit is skipped).
@@ -625,6 +794,8 @@ use blam_render::render::render_visibility::visible_level;
     /// neither.
     #[test]
     fn the_program_memo_changes_no_shader() {
+        // It turns the process-wide translation cache off: hold its switch.
+        let _translation_switch = super::TRANSLATION_SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use blam_render::rasterizer::rasterizer_shader_definitions::ShaderStage;
         use blam_render::render::render_debug_structure::DebugColour;
         // The memo is what is measured: translations kept on disk would
@@ -1237,6 +1408,8 @@ mod tag_store_tests {
     /// cache off (the control). Prints the three times and the hits.
     #[test]
     fn a_level_loads_the_same_from_the_shader_cache() {
+        // It turns the process-wide translation cache off: hold its switch.
+        let _translation_switch = super::TRANSLATION_SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use blam_shade::translate::translation_cache;
         use blam_render::render::render_debug_structure::DebugColour;
         let folder = crate::core::test_kits::unique_temp_dir("level-shader-cache");
@@ -1308,6 +1481,8 @@ mod tag_store_tests {
     /// shared.
     #[test]
     fn a_level_loads_the_same_through_the_tag_store() {
+        // It turns the process-wide tag store off and on: hold its switch.
+        let _store_switch = crate::core::source::store::TEST_SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use blam_render::render::render_debug_structure::DebugColour;
         for (game, scenario) in [
             (GameId::Halo2, "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa"),
@@ -1323,9 +1498,12 @@ mod tag_store_tests {
             }
             let run = |on: bool| {
                 store::set_enabled(on);
-                let before = store::stats();
+                // The load reads in a scope of its own, whose counts no
+                // other test reading the table at the same time can move
+                // (the table-wide `store::stats` could).
+                let pins = store::instances().load_scope();
                 let started = Instant::now();
-                let loaded = load_level_in_store(LevelRequest { host: crate::app::model_preview::load::render_host::render_host(),
+                let loaded = store::within(&pins, || load_level_in_store(LevelRequest { host: crate::app::model_preview::load::render_host::render_host(),
                     tags_root: tags.clone(),
                     kit_root: None,
                     game,
@@ -1334,14 +1512,14 @@ mod tag_store_tests {
                     document: None,
                     selection: None,
                 })
-                .expect("loads");
+                .expect("loads"));
                 let took = started.elapsed();
-                let after = store::stats();
+                let (parsed, shared) = pins.stats();
                 let shaders = match &loaded.scene.halo3 {
                     Some(halo3) => halo3.shaders.clone(),
                     None => loaded.scene.frame(DebugColour::Game).shaders,
                 };
-                (scene_print(&loaded.scene.scene), shaders, took, after.parsed - before.parsed, after.shared - before.shared)
+                (scene_print(&loaded.scene.scene), shaders, took, parsed, shared)
             };
             // A first load warms the machine for both (discarded); then the
             // store off and on twice each, alternating, the best of each

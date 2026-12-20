@@ -131,7 +131,7 @@ mod panel_clock {
         /// One pass of the panel `step` seconds of egui time after the last,
         /// painted as eframe paints.
         fn pass(&mut self, tag: &PanelTag<'_>, step: f64) {
-            self.pass_with(step, |ui| draw_panel(ui, tag, None));
+            self.pass_with(step, |ui| draw_panel(ui, tag, None, None));
         }
 
         /// One pass drawing `draw` in the central panel, `step` seconds of
@@ -447,6 +447,14 @@ mod panel_clock {
             harness.pass(&tag, 0.0);
             assert!(opened.elapsed() < SETTLE, "the first level never opened its gate");
         }
+        // The live meter continues adapting with Animate off. Freeze it
+        // at the shown value for the held-picture control: otherwise a
+        // moving baseline can hide a genuine change across the reload.
+        let state = &first.scene.halo3.as_ref().expect("Riverworld's view").state;
+        let mut fx = state.view().camera_fx;
+        fx.exposure.stops = fx.stops();
+        fx.exposure.auto = false;
+        state.set_camera_fx(fx);
         harness.pass(&tag, 0.0);
         let settled = screen(&harness);
         harness.pass(&tag, 0.0);
@@ -454,6 +462,7 @@ mod panel_clock {
         let pixels = settled.len() / 4;
         let card_px = differing(&card, &settled);
         println!("riverworld: the card differs from the settled picture in {card_px} of {pixels} px; two settled passes in {again}");
+        assert_eq!(again, 0, "the held-picture control is still");
         assert!(card_px > pixels / 4, "control: the card is told from the picture ({card_px} of {pixels} px)");
 
         // The reload, as the panel's poll takes it. The caches go with
@@ -547,8 +556,8 @@ mod panel_clock {
         let (owner_a, owner_b) = (tab_owner(&harness.ctx, A), tab_owner(&harness.ctx, B));
         let both = |ui: &mut egui::Ui| {
             ui.columns(2, |columns| {
-                draw_panel(&mut columns[0], &tag_a, None);
-                draw_panel(&mut columns[1], &tag_b, None);
+                draw_panel(&mut columns[0], &tag_a, None, None);
+                draw_panel(&mut columns[1], &tag_b, None, None);
             });
         };
         let started = Instant::now();
@@ -593,7 +602,7 @@ mod panel_clock {
         }
         // B draws on, making nothing again: all it uses was kept.
         // In its own column, as before: the same view, the same size.
-        harness.pass_with(1.0 / 60.0, |ui| ui.columns(2, |columns| draw_panel(&mut columns[1], &tag_b, None)));
+        harness.pass_with(1.0 / 60.0, |ui| ui.columns(2, |columns| draw_panel(&mut columns[1], &tag_b, None, None)));
         assert!(harness.resources().level_settled(), "the open tab draws whole at once");
         assert_eq!(harness.resources().cache_sizes(), Some(after_a), "the open tab's resources were all kept");
 

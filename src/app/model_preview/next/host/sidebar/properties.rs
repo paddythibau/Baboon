@@ -284,6 +284,7 @@ pub(in crate::app) fn merge_ops(into: &mut DeferredOps, from: DeferredOps) {
         model_variant_ops,
         function_data_ops,
         string_list_ops,
+        objective_ops,
     } = from;
     into.pending.extend(pending);
     into.block_ops.extend(block_ops);
@@ -296,6 +297,7 @@ pub(in crate::app) fn merge_ops(into: &mut DeferredOps, from: DeferredOps) {
     into.model_variant_ops.extend(model_variant_ops);
     into.function_data_ops.extend(function_data_ops);
     into.string_list_ops.extend(string_list_ops);
+    into.objective_ops.extend(objective_ops);
 }
 
 /// The batch setting `field` (a path under each element) to `input` in
@@ -749,15 +751,15 @@ fn common_merged_source(subjects: &[SubjectRef]) -> Option<u16> {
 fn draw_merged(ui: &mut egui::Ui, cx: &mut CardCx<'_, '_>, subjects: &[SubjectRef], anchor: Option<usize>, source: u16) {
     let weak = ui.visuals().weak_text_color();
     let (Some(game), Some(loaded)) = (cx.game, cx.loaded.clone()) else { return };
-    let Some(merge) = loaded.level.scenario.merges.sources.get(usize::from(source)) else { return };
+    let Some(merge) = edit::subject_merges(&loaded).sources.get(usize::from(source)).cloned() else { return };
     let lives_in = format!("{}.{}", merge.path, merge.group);
     let role = role_of(&EditTag::Merged { group: merge.group.clone(), path: merge.path.clone() });
     let (Some(edit), Some(role)) = (cx.edit.as_deref_mut(), role) else {
         ui.label(egui::RichText::new(format!("{} lives in {lives_in}: open that tag to see and edit its fields.", subjects[0].label())).color(weak));
         return;
     };
-    let Some(doc) = edit::merged_documents(edit.open_tags, Some(&loaded)).into_iter().find(|doc| doc.source == source) else {
-        edit.out.hold_documents.push((merge.group.clone(), merge.path.clone()));
+    let Some(doc) = edit::merged_documents(edit.open_tags, Some(&loaded)).into_iter().find(|doc| doc.source == Some(source)) else {
+        edit.out.hold_documents.push((merge.group, merge.path));
         ui.label(egui::RichText::new(format!("Opening {lives_in}…")).color(weak));
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         return;
@@ -804,7 +806,7 @@ fn target_of(cx: &CardCx<'_, '_>, subject: &SubjectRef) -> PropertiesTarget {
     let merged = |i: u16| -> String {
         cx.loaded
             .as_ref()
-            .and_then(|loaded| loaded.level.scenario.merges.sources.get(usize::from(i)).map(|source| format!("{}.{}", source.path, source.group)))
+            .and_then(|loaded| edit::subject_merges(loaded).sources.get(usize::from(i)).map(|source| format!("{}.{}", source.path, source.group)))
             .unwrap_or_else(|| "another tag".to_owned())
     };
     match *subject {

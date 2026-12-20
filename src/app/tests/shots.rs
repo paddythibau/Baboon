@@ -31,19 +31,24 @@ impl Harness {
             .as_ref()
             .and_then(|recording| recording.wgpu.clone())
             .expect("a shooting harness (Harness::shooting)");
-        let started = Instant::now();
-        let image = loop {
-            let image = self.shoot_wgpu(&render_state);
-            if self.views_settled(&render_state) || started.elapsed() > SHOT_SETTLE {
-                break image;
-            }
-            self.frame(Vec::new());
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let image = self.shoot_settled(&render_state);
         if let Some(folder) = path.parent() {
             let _ = std::fs::create_dir_all(folder);
         }
         image.save(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    }
+
+    /// [`Harness::shoot_wgpu`], running frames until the views have settled.
+    fn shoot_settled(&mut self, render_state: &eframe::egui_wgpu::RenderState) -> image::RgbaImage {
+        let started = Instant::now();
+        loop {
+            let image = self.shoot_wgpu(render_state);
+            if self.views_settled(render_state) || started.elapsed() > SHOT_SETTLE {
+                return image;
+            }
+            self.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Whether the last frame's views are drawn whole: none queued a paint
@@ -57,7 +62,7 @@ impl Harness {
         let idle = renderer
             .callback_resources
             .get::<blam_render::render::views::render_view::ViewportResources>()
-            .is_none_or(blam_render::render::views::render_view::ViewportResources::pipelines_idle);
+            .is_none_or(|resources| resources.pipelines_idle() && resources.hud_settled());
         idle && crate::app::model_preview::next::host::object_view::last_view_settled(&self.ctx)
     }
 }
@@ -1132,28 +1137,68 @@ fn app_shots_of_the_theme_editor() {
     }
 }
 
+/// A HUD drawn before the GPU device is lost draws the same on the device
+/// that replaces it: its shaders, bitmaps and buffers are made again.
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn a_hud_draws_the_same_after_a_lost_device() {
+    let root = crate::core::test_kits::kit_tags(GameId::HaloReach);
+    if !root.is_dir() {
+        return crate::core::test_kits::skip_missing_kit_file(GameId::HaloReach.as_str(), &root);
+    }
+    let Some(first) = wgpu_render_state() else {
+        return;
+    };
+    let host = |h: &Harness, state: &eframe::egui_wgpu::RenderState, generation: u64| {
+        crate::app::model_preview::next::host::state::sync_render_state(&h.ctx, Some(state), generation)
+    };
+    let mut h = Harness::recording();
+    assert!(host(&h, &first, 0));
+    h.frame(Vec::new());
+    let entries = install_kit_subtree(&mut h, &root, GameId::HaloReach, "ui/chud");
+    let key = entry_ending_with(&entries, "ui/chud/assault_rifle.chud_definition").key.clone();
+    h.app.select_entry(key.clone(), &h.ctx.clone());
+    frames_until(&mut h, "the HUD Preview tab", |h| h.painted.iter().any(|text| text == "HUD Preview"));
+    let id = h.app.model.kits[h.app.model.active].id;
+    let preview = h.app.views[id].caches.model_previews.entry(key.clone()).or_default();
+    preview.active_tab = crate::app::model_preview::state::ModelTagPanelTab::HudPreview;
+    preview.hud.open = true;
+    frames_until(&mut h, "the HUD read", |h| h.app.views[id].caches.model_previews[&key].hud.is_read_for_shot());
+    h.app.views[id].caches.model_previews.get_mut(&key).unwrap().hud.settle_clock_for_shot();
+    // The boot-up, played out.
+    h.idle(400);
+    let [screen] = h.paint_callback_rects()[..] else { panic!("the HUD alone is painted") };
+    // The screen's own pixels: the status line clears in its own time.
+    let hud = |h: &mut Harness, state: &eframe::egui_wgpu::RenderState| {
+        let [left, top, width, height] = [screen.left(), screen.top(), screen.width(), screen.height()].map(|side| side as u32);
+        image::imageops::crop_imm(&h.shoot_settled(state), left, top, width, height).to_image()
+    };
+    let before = hud(&mut h, &first);
+    assert!(before.pixels().any(|pixel| pixel != before.get_pixel(0, 0)), "the HUD is drawn");
+    h.idle(3);
+    assert!(before == hud(&mut h, &first), "it holds still with no loss");
+
+    first.device.destroy();
+    let second = wgpu_render_state().expect("a second device");
+    assert!(host(&h, &second, 1), "installed again");
+    h.idle(3);
+    assert!(before == hud(&mut h, &second), "the same picture on the new device");
+}
+
 /// Reach's assault rifle HUD in its HUD Preview tab, as `app_hud_ar.png` in
-/// `BABOON_APP_SHOTS`, with `BLAM_TEST_HREK` naming the kit's tags.
+/// `BABOON_APP_SHOTS`, with `BLAM_TEST_HREK` naming the kit's tags
+/// (or `BABOON_SHOT_GAME` another game, read from its own kit's variable).
 /// `BABOON_SHOT_TAG` names another HUD, or a weapon, vehicle or biped
 /// whose HUD Preview tab is shot, its `BABOON_SHOT_HUD`th HUD.
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 #[ignore = "writes screenshots for a person to look at; run with BABOON_APP_SHOTS"]
 fn app_shots_of_a_hud_preview() {
-    let (Some(dir), Ok(root)) = (
-        std::env::var_os("BABOON_APP_SHOTS"),
-        std::env::var("BLAM_TEST_HREK"),
-    ) else {
+    let Some(dir) = std::env::var_os("BABOON_APP_SHOTS") else {
         return;
     };
-    let root = std::path::PathBuf::from(root.replace('/', std::path::MAIN_SEPARATOR_STR));
     let dir = std::path::PathBuf::from(dir);
-    let tag = std::env::var("BABOON_SHOT_TAG").unwrap_or_else(|_| "ui/chud/assault_rifle.chud_definition".to_owned());
-    let mut h = Harness::shooting().with_theme(std::env::var_os("BABOON_SHOT_DARK").is_some());
-    h.frame(Vec::new());
-    let subtree = tag.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned();
-    // `BABOON_SHOT_GAME` (`h3`, `odst`) reads the kit at `BLAM_TEST_HREK`
-    // as that game's.
+    // `BABOON_SHOT_GAME` (`h3`, `odst`, `h2`, `ce`) shoots that game's HUD.
     let game = match std::env::var("BABOON_SHOT_GAME").as_deref() {
         Ok("h3") => GameId::Halo3,
         Ok("odst") => GameId::Halo3Odst,
@@ -1161,6 +1206,15 @@ fn app_shots_of_a_hud_preview() {
         Ok("ce") => GameId::HaloCe,
         _ => GameId::HaloReach,
     };
+    let root = crate::core::test_kits::kit_tags(game);
+    if !root.is_dir() {
+        return crate::core::test_kits::skip_missing_kit_file(game.as_str(), &root);
+    }
+    let root = std::path::PathBuf::from(root.to_string_lossy().replace('/', std::path::MAIN_SEPARATOR_STR));
+    let tag = std::env::var("BABOON_SHOT_TAG").unwrap_or_else(|_| "ui/chud/assault_rifle.chud_definition".to_owned());
+    let mut h = Harness::shooting().with_theme(std::env::var_os("BABOON_SHOT_DARK").is_some());
+    h.frame(Vec::new());
+    let subtree = tag.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned();
     let entries = install_kit_subtree(&mut h, &root, game, &subtree);
     let key = entry_ending_with(&entries, &tag).key.clone();
     h.app.select_entry(key.clone(), &h.ctx.clone());
@@ -1231,6 +1285,11 @@ fn app_shots_of_a_hud_preview() {
     if std::env::var_os("BABOON_SHOT_GUIDES").is_some() {
         hud.show_guides_for_shot();
     }
+    // Read on a worker thread: shoot once it's done.
+    let read_key = key.clone();
+    frames_until(&mut h, "the HUD read", move |h| {
+        h.app.views[id].caches.model_previews.get(&read_key).is_some_and(|preview| preview.hud.is_read_for_shot())
+    });
     h.idle(10);
     // `BABOON_SHOT_OPEN` and `BABOON_SHOT_HIDE` name widget groups (by
     // comma) to open out, and to switch off, in the Widgets card.
@@ -1361,7 +1420,7 @@ fn app_shots_of_a_hud_preview() {
 /// A windowless egui-wgpu render state whose device comes from the new
 /// renderer's descriptor, as `startup.rs` asks eframe for one; `None` with
 /// no adapter.
-pub(super) fn wgpu_render_state() -> Option<eframe::egui_wgpu::RenderState> {
+pub(in crate::app) fn wgpu_render_state() -> Option<eframe::egui_wgpu::RenderState> {
     use blam_render::rasterizer::Gpu;
     use blam_render::rasterizer::rasterizer::block_on;
     if blam_render::rasterizer::rasterizer::gpu_tests_skipped() {
