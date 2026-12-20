@@ -1530,16 +1530,28 @@ fn draw_page(ui: &mut Ui, state: &mut HudPreviewState) {
 }
 
 fn draw_header(ui: &mut Ui, state: &mut HudPreviewState) {
+    const VIEW: (ButtonIcon, &str, &str) = (ButtonIcon::ToolInspect, "Inspect", "Look at the HUD: a click picks a widget to see its details.");
+    const EDIT: (ButtonIcon, &str, &str) =
+        (ButtonIcon::ToolSelect, "Edit", "Pick and drag widgets, widget groups and origins to move them in their HUD definitions.");
     let mut editing = state.editing;
-    egui::ComboBox::from_id_salt("hud_preview_edit")
-        .selected_text(if editing { "Edit" } else { "View" })
-        .width(64.0)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut editing, false, "View");
-            ui.selectable_value(&mut editing, true, "Edit");
-        })
-        .response
-        .on_hover_text("View looks at the HUD. Edit drags widgets, widget groups and origins to move them in their HUD definitions.");
+    let (icon, label, _) = if editing { EDIT } else { VIEW };
+    crate::app::ui_kit::button_icons::fixed_width_icon_text_menu_button(ui, icon, label, 84.0, |ui| {
+        ui.set_width(200.0);
+        for (on, (icon, label, tip)) in [(false, VIEW), (true, EDIT)] {
+            let picked = ui
+                .with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                    crate::app::ui_kit::button_icons::selectable_icon_text_button(ui, icon, label, editing == on)
+                })
+                .inner
+                .on_hover_text(tip);
+            if picked.clicked() {
+                editing = on;
+                ui.close();
+            }
+        }
+    })
+    .response
+    .on_hover_text(format!("Mode: {label}"));
     if editing != state.editing {
         cancel_drag(state);
         state.editing = editing;

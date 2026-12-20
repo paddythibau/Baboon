@@ -10,7 +10,8 @@ use blam_sim::models::models::{BatchOutline, RenderModelLayer};
 use crate::app::ui_kit::style::{foundation_group_bg, foundation_group_edge, text_dark};
 use crate::app::model_preview::load::derived::{COLLISION_COLOR, PHYSICS_COLOR};
 use crate::app::model_preview::animation::skin_point;
-use crate::app::ui_kit::tag_icons::{MATERIAL_EFFECTS_ICON, tag_icon, tag_icon_image};
+use crate::app::ui_kit::button_icons::{ButtonIcon, paint_button_icon_at};
+use crate::app::ui_kit::tag_icons::{MATERIAL_EFFECTS_ICON, TagIcon, tag_icon, tag_icon_colour, tag_icon_image};
 use crate::core::game::GameId;
 use eframe::egui;
 use eframe::egui::{Color32, Pos2, Stroke, Ui};
@@ -432,6 +433,13 @@ fn is_overlay(layer: RenderModelLayer) -> bool {
     matches!(layer, RenderModelLayer::Collision | RenderModelLayer::Physics)
 }
 
+/// A line's icon in the box.
+enum LineIcon {
+    /// The region icon, in its model's colour.
+    Region(Color32),
+    Tag(TagIcon),
+}
+
 /// What the box's second line names.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::app::model_preview) enum FaceMaterial<'a> {
@@ -470,9 +478,9 @@ pub(in crate::app::model_preview) fn face_details<'a>(
     Some((batch.layer, part, material))
 }
 
-/// The box in the viewport's bottom-left corner naming the hovered face: its
-/// model's icon (render, collision or physics) by its permutation and
-/// region, then its shader's icon by its name, or for collision, the
+/// The box in the viewport's bottom-left corner naming the hovered face: the
+/// region icon, in its model's colour (render, collision or physics), by its
+/// permutation and region, then its shader's icon by its name, or for collision, the
 /// material effects icon by its collision material.
 pub(in crate::app::model_preview) fn draw_face_details(
     ui: &mut Ui,
@@ -490,10 +498,11 @@ pub(in crate::app::model_preview) fn draw_face_details(
         _ if game == Some(GameId::HaloCe) => *b"mod2",
         _ => *b"mode",
     });
-    let mut lines = vec![(tag_icon(Some(model_group), game), part)];
+    let region = tag_icon_colour(model_group, game).unwrap_or_else(text_dark);
+    let mut lines = vec![(LineIcon::Region(region), part)];
     match material {
-        Some(FaceMaterial::Shader(name, group)) => lines.push((tag_icon(Some(group), game), name.to_owned())),
-        Some(FaceMaterial::Collision(name)) => lines.push((MATERIAL_EFFECTS_ICON, name.to_owned())),
+        Some(FaceMaterial::Shader(name, group)) => lines.push((LineIcon::Tag(tag_icon(Some(group), game)), name.to_owned())),
+        Some(FaceMaterial::Collision(name)) => lines.push((LineIcon::Tag(MATERIAL_EFFECTS_ICON), name.to_owned())),
         None => {}
     }
     let font = egui::FontId::proportional(12.0);
@@ -513,9 +522,12 @@ pub(in crate::app::model_preview) fn draw_face_details(
     for (line, (line_icon, galley)) in galleys.into_iter().enumerate() {
         let center_y = rect.top() + pad + row * (line as f32 + 0.5);
         let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + pad + icon * 0.5, center_y), egui::Vec2::splat(icon));
-        tag_icon_image(clipped.ctx(), line_icon, icon)
-            .fit_to_exact_size(icon_rect.size())
-            .paint_at(&clipped, icon_rect);
+        match line_icon {
+            LineIcon::Region(colour) => paint_button_icon_at(&clipped, ButtonIcon::Region, icon_rect, colour),
+            LineIcon::Tag(line_icon) => {
+                tag_icon_image(clipped.ctx(), line_icon, icon).fit_to_exact_size(icon_rect.size()).paint_at(&clipped, icon_rect);
+            }
+        }
         painter.galley(egui::pos2(icon_rect.right() + gap, center_y - galley.size().y * 0.5), galley, text_dark());
     }
 }

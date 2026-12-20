@@ -187,6 +187,9 @@ pub(in crate::app) enum RailIcon {
     Button(super::ButtonIcon),
     /// A tag type's icon, by its group tag (as Reach names it).
     Tag([u8; 4]),
+    /// A button icon in the colour of a tag type's icon, by its group tag
+    /// (as Reach names it).
+    Tinted(super::ButtonIcon, [u8; 4]),
 }
 
 /// One of a sidebar's tabs: what it picks, its icon and its name.
@@ -372,5 +375,9 @@ pub(in crate::app) fn paint_rail_icon(ui: &Ui, icon: RailIcon, glyph: Rect) {
             Some(crate::core::game::GameId::HaloReach),
             glyph,
         ),
+        RailIcon::Tinted(icon, group) => {
+            let colour = super::tag_icons::tag_icon_colour(u32::from_be_bytes(group), Some(crate::core::game::GameId::HaloReach));
+            super::paint_button_icon_at(ui, icon, glyph, colour.unwrap_or_else(super::text_dark));
+        }
     }
 }

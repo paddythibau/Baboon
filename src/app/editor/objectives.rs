@@ -324,7 +324,7 @@ enum DropSpot {
 
 /// The Tag Fields | Objectives tabs over a scenario.
 pub(in crate::app) fn draw_objectives_tabs(ui: &mut Ui, state: &mut ObjectivesViewState) {
-    draw_preview_panel_toggle(ui, &mut state.active, false, true, "AI Objectives", ButtonIcon::Group);
+    draw_preview_panel_toggle(ui, &mut state.active, false, true, "AI Objectives", ButtonIcon::Objectives);
 }
 
 fn string_id(holder: &blam_tags::TagStruct<'_>, field: &str) -> String {

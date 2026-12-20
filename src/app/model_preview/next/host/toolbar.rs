@@ -149,7 +149,7 @@ impl ToolMode {
     pub fn icon(self) -> ButtonIcon {
         match self {
             ToolMode::Look => ButtonIcon::Camera,
-            ToolMode::Select => ButtonIcon::ToolInspect,
+            ToolMode::Select => ButtonIcon::ToolSelect,
             ToolMode::Move => ButtonIcon::ToolMove,
             ToolMode::Rotate => ButtonIcon::ToolRotate,
             ToolMode::Scale => ButtonIcon::ToolScale,

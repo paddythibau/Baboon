@@ -36,7 +36,12 @@ struct Sections {
 /// `title` and whether it is `shown` by tab.
 pub(in crate::app::model_preview) fn setup_tabs_by(of: impl Fn(SetupTab) -> (&'static str, bool)) -> [GridTab; 6] {
     SetupTab::ALL.map(|tab| {
+        let (title, shown) = of(tab);
         let icon = match tab {
+            // Permutations, by the region they are of, in the render model's
+            // colour; a scenario's BSPs and a decorator set's cards by the
+            // render model's own icon.
+            SetupTab::Model if title == PERMUTATIONS => RailIcon::Tinted(ButtonIcon::Region, *b"mode"),
             SetupTab::Model => RailIcon::Tag(*b"mode"),
             SetupTab::Materials => RailIcon::Tag(*b"rmsh"),
             SetupTab::Weapons => RailIcon::Tag(*b"weap"),
@@ -44,10 +49,12 @@ pub(in crate::app::model_preview) fn setup_tabs_by(of: impl Fn(SetupTab) -> (&'s
             SetupTab::Functions => RailIcon::Button(ButtonIcon::Function),
             SetupTab::Sound => RailIcon::Tag(*b"snd!"),
         };
-        let (title, shown) = of(tab);
         GridTab { id: tab.id(), title, icon, home: Side::Right, shown, least_width: 0.0 }
     })
 }
+
+/// The Model tab's title for an object's permutations.
+const PERMUTATIONS: &str = "Permutations";
 
 /// What the tabs of a pass draw from, read once for them all: the sections
 /// the object has, and its effects' and functions' names.
@@ -90,7 +97,7 @@ impl<'a> SetupContents<'a> {
                 } else if has.bsps && !has.permutations {
                     "Structure BSPs"
                 } else {
-                    "Permutations"
+                    PERMUTATIONS
                 };
                 (title, has.bsps || has.decorators || has.permutations)
             }

@@ -152,6 +152,12 @@ pub(in crate::app) enum ButtonIcon {
     ToolMove,
     ToolRotate,
     ToolScale,
+    /// Picking things in a view: an arrow over a dotted box.
+    ToolSelect,
+    /// A model's region: a cube split into its parts.
+    Region,
+    /// AI objectives: a funnel in a frame.
+    Objectives,
     NewTag,
     TableView,
     Bitmap,
@@ -279,6 +285,9 @@ pub(in crate::app) fn button_icon_svg(icon: ButtonIcon) -> &'static str {
         ButtonIcon::ToolMove => include_root_str!("assets/Button Icons/tool-move.svg"),
         ButtonIcon::ToolRotate => include_root_str!("assets/Button Icons/tool-rotate.svg"),
         ButtonIcon::ToolScale => include_root_str!("assets/Button Icons/tool-scale.svg"),
+        ButtonIcon::ToolSelect => include_root_str!("assets/Button Icons/tool-select.svg"),
+        ButtonIcon::Region => include_root_str!("assets/tag icons/Region.svg"),
+        ButtonIcon::Objectives => include_root_str!("assets/tag icons/Objectives.svg"),
         ButtonIcon::NewTag => include_root_str!("assets/Button Icons/New Tag.svg"),
         ButtonIcon::TableView => include_root_str!("assets/Button Icons/Table View.svg"),
         ButtonIcon::View => include_root_str!("assets/Button Icons/View.svg"),

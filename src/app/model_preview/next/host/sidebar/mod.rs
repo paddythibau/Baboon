@@ -114,7 +114,7 @@ pub const TAB_GROUPS: &[TabGroup] = &[
         cards: &[ov::CARD_NETGAME, ov::CARD_VOLUMES, ov::CARD_CINEMATICS, ov::CARD_COMMENTS],
     },
     TabGroup { id: "environment", title: "Environment", icon: ButtonIcon::Shading, cards: &[ov::CARD_LIGHTING, ov::CARD_SOUND] },
-    TabGroup { id: "ai", title: "AI", icon: ButtonIcon::NavigationPane, cards: &[ov::CARD_AI, ov::CARD_AI_OBJECTIVES] },
+    TabGroup { id: "ai", title: "AI", icon: ButtonIcon::Objectives, cards: &[ov::CARD_AI, ov::CARD_AI_OBJECTIVES] },
 ];
 
 /// One of the sidebar's tabs, for a tab's cards: its group's, or a lone

@@ -47,7 +47,7 @@ use crate::app::ui_kit::{CheckboxUi as _, ValueComboBox};
 pub const CARD: CardDef = CardDef {
     id: CARD_AI_OBJECTIVES,
     title: "AI Objectives",
-    icon: ButtonIcon::TableView,
+    icon: ButtonIcon::Objectives,
     games: GameSet::H3_ON,
     // The grid reads the document; the render checks need the level only to draw.
     needs_level: false,
