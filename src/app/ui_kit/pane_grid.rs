@@ -1,0 +1,724 @@
+//! A preview page's panes: the picture in the middle, and a column of up to
+//! [`MAX_PANES`] stacked panes at either side, each a set of tabs. A tab
+//! drags to another place in its strip, to another pane, above or below a
+//! pane to split it, or to an edge of the picture with no column, which
+//! makes one. A pane or a column left with no tabs goes, and the picture
+//! takes its room.
+//!
+//! The page says which tabs it has ([`GridTab`]) and draws what is in them;
+//! where they are is the user's ([`GridState`]).
+
+use eframe::egui;
+use eframe::egui::{Rect, Ui};
+
+use super::button_icons::menu_config;
+use super::dock::{
+    RailIcon, RailTab, SidebarLimits, SidebarSplit, TAB_RAIL_WIDTH, draw_pane_rail, draw_sidebar_resize_handle, paint_rail_icon,
+    pane_rail_tab_rect, pane_rail_tabs_height, split_left_sidebar, split_sidebar,
+};
+use super::style::{foundation_group_edge, foundation_section_bar};
+
+/// How many panes a column stacks.
+pub(in crate::app) const MAX_PANES: usize = 3;
+/// How far into the picture, from an edge with no column, or into a pane
+/// from its top or bottom, a dragged tab is dropped to make a pane there.
+pub(in crate::app) const NEW_PANE_ZONE: f32 = 96.0;
+/// The shortest a stacked pane is dragged to, while the column has room.
+const MIN_PANE_HEIGHT: f32 = 120.0;
+/// The room between a tabbed pane's border and what is in it.
+const PANE_PADDING: f32 = 8.0;
+/// A pane's only tab is dragged by this much of its card's header.
+const HEADER_HANDLE_HEIGHT: f32 = 36.0;
+
+/// Which of the page's two columns a pane is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum Side {
+    Left = 0,
+    Right = 1,
+}
+
+const SIDES: [Side; 2] = [Side::Left, Side::Right];
+
+/// One of the page's tabs.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) struct GridTab {
+    pub(in crate::app) id: &'static str,
+    pub(in crate::app) title: &'static str,
+    pub(in crate::app) icon: RailIcon,
+    /// The column it starts in.
+    pub(in crate::app) home: Side,
+    /// It has something to show: one that doesn't keeps its place.
+    pub(in crate::app) shown: bool,
+    /// Its content is one card whose header can stand for the tab, so that
+    /// alone in a pane it needs no strip.
+    pub(in crate::app) headed: bool,
+}
+
+/// How one column behaves.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) struct ColumnSpec {
+    pub(in crate::app) limits: SidebarLimits,
+    /// Folded to its strips on a page narrower than this, unless the user
+    /// says otherwise.
+    pub(in crate::app) fold_below: f32,
+    /// Its only pane keeps its strip with one tab, so it can always fold.
+    pub(in crate::app) keeps_strip: bool,
+}
+
+/// Each column's behaviour, `[left, right]`.
+pub(in crate::app) type GridSpec = [ColumnSpec; 2];
+
+/// Tabs that share a pane.
+#[derive(Clone, Debug, PartialEq)]
+struct Pane {
+    /// Every tab put here, those not shown now included.
+    tabs: Vec<&'static str>,
+    /// The tab picked, while it shows; else the first.
+    current: Option<&'static str>,
+    /// Its height against the column's other panes.
+    share: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Column {
+    width: f32,
+    /// Folded to its strips: `None` by the page's width
+    /// ([`ColumnSpec::fold_below`]).
+    folded: Option<bool>,
+    panes: Vec<Pane>,
+}
+
+/// Where the user put the page's tabs.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct GridState {
+    columns: [Column; 2],
+}
+
+/// Where a dragged tab goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum TabDrop {
+    /// Into a pane, before its `index`th tab shown.
+    Into { side: Side, pane: usize, index: usize },
+    /// A pane of its own above or `below` this one.
+    Split { side: Side, pane: usize, below: bool },
+    /// A column of its own, at an edge with none.
+    Column(Side),
+}
+
+/// One pane as laid out.
+#[derive(Clone, Debug)]
+pub(in crate::app) struct PaneLayout {
+    /// Its place in the column, panes with nothing shown included.
+    pub(in crate::app) pane: usize,
+    pub(in crate::app) rect: Rect,
+    /// It has a tab strip; otherwise its one tab fills it.
+    pub(in crate::app) strip: bool,
+    /// Its strip has the button that folds the column.
+    fold_button: bool,
+    /// The tabs shown, in order.
+    pub(in crate::app) tabs: Vec<GridTab>,
+}
+
+impl PaneLayout {
+    /// Where its strip's `index`th tab is.
+    pub(in crate::app) fn tab_rect(&self, index: usize) -> Rect {
+        pane_rail_tab_rect(self.rect, index, self.fold_button)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) struct ColumnLayout {
+    pub(in crate::app) rect: Rect,
+    /// The gap beside the picture, which drags the column's width.
+    pub(in crate::app) handle: Rect,
+    pub(in crate::app) folded: bool,
+    pub(in crate::app) panes: Vec<PaneLayout>,
+}
+
+/// Where the picture and the panes go.
+#[derive(Clone, Debug)]
+pub(in crate::app) struct GridLayout {
+    pub(in crate::app) page_width: f32,
+    pub(in crate::app) main: Rect,
+    /// `[left, right]`, each while it has a tab to show.
+    columns: [Option<ColumnLayout>; 2],
+}
+
+impl GridLayout {
+    pub(in crate::app) fn column(&self, side: Side) -> Option<&ColumnLayout> {
+        self.columns[side as usize].as_ref()
+    }
+
+    /// The picture's edge where a tab makes `side`'s column.
+    fn edge_zone(&self, side: Side) -> Rect {
+        let mut zone = self.main;
+        match side {
+            Side::Left => zone.max.x = zone.max.x.min(zone.min.x + NEW_PANE_ZONE),
+            Side::Right => zone.min.x = zone.min.x.max(zone.max.x - NEW_PANE_ZONE),
+        }
+        zone
+    }
+}
+
+impl GridState {
+    /// Every tab at home, the columns `widths` (`[left, right]`) wide.
+    pub(in crate::app) fn new(widths: [f32; 2]) -> Self {
+        Self { columns: widths.map(|width| Column { width, folded: None, panes: Vec::new() }) }
+    }
+
+    /// Whether `side` is asked to fold on a page `page_width` wide.
+    pub(in crate::app) fn folded(&self, spec: &GridSpec, side: Side, page_width: f32) -> bool {
+        self.columns[side as usize].folded.unwrap_or(page_width < spec[side as usize].fold_below)
+    }
+
+    pub(in crate::app) fn set_folded(&mut self, side: Side, folded: bool) {
+        self.columns[side as usize].folded = Some(folded);
+    }
+
+    /// Where `tab` is: its column, its pane and its place there.
+    pub(in crate::app) fn place(&self, tab: &str) -> Option<(Side, usize, usize)> {
+        SIDES.into_iter().find_map(|side| {
+            let panes = self.columns[side as usize].panes.iter().enumerate();
+            panes.into_iter().find_map(|(pane, held)| Some((side, pane, held.tabs.iter().position(|id| *id == tab)?)))
+        })
+    }
+
+    /// Gives each of `tabs` with no place yet one in its home column, before
+    /// those that follow it in `tabs`.
+    fn settle(&mut self, tabs: &[GridTab]) {
+        for (at, tab) in tabs.iter().enumerate() {
+            if self.place(tab.id).is_some() {
+                continue;
+            }
+            let panes = &mut self.columns[tab.home as usize].panes;
+            if panes.is_empty() {
+                panes.push(Pane { tabs: Vec::new(), current: None, share: 1.0 });
+            }
+            let held = &mut panes[0].tabs;
+            let before = held.iter().position(|id| tabs[at + 1..].iter().any(|later| later.id == *id)).unwrap_or(held.len());
+            held.insert(before, tab.id);
+        }
+    }
+
+    /// Shows `tab` in its pane, its column unfolded.
+    pub(in crate::app) fn show(&mut self, tabs: &[GridTab], tab: &'static str, spec: &GridSpec, page_width: f32) {
+        self.settle(tabs);
+        let Some((side, pane, _)) = self.place(tab) else { return };
+        self.columns[side as usize].panes[pane].current = Some(tab);
+        if self.folded(spec, side, page_width) {
+            self.set_folded(side, false);
+        }
+    }
+
+    /// Moves `tab` to where it was dropped, and shows it there.
+    pub(in crate::app) fn move_tab(&mut self, tabs: &[GridTab], tab: &'static str, to: TabDrop) {
+        self.settle(tabs);
+        let Some((from_side, from_pane, from_index)) = self.place(tab) else { return };
+        let side = match to {
+            TabDrop::Into { side, pane, index } => {
+                let Some(target) = self.columns[side as usize].panes.get(pane) else { return };
+                let mut shown = target.tabs.iter().copied().filter(|id| tabs.iter().any(|known| known.id == *id && known.shown));
+                let before = shown.nth(index);
+                if before != Some(tab) {
+                    self.take(from_side, from_pane, from_index);
+                    let held = &mut self.columns[side as usize].panes[pane].tabs;
+                    let at = before.and_then(|before| held.iter().position(|id| *id == before)).unwrap_or(held.len());
+                    held.insert(at, tab);
+                }
+                self.columns[side as usize].panes[pane].current = Some(tab);
+                side
+            }
+            TabDrop::Split { side, pane, below } => {
+                let Some(target) = self.columns[side as usize].panes.get(pane) else { return };
+                if target.tabs == [tab] {
+                    return;
+                }
+                let share = target.share * 0.5;
+                self.take(from_side, from_pane, from_index);
+                let panes = &mut self.columns[side as usize].panes;
+                panes[pane].share = share;
+                panes.insert(pane + usize::from(below), Pane { tabs: vec![tab], current: Some(tab), share });
+                side
+            }
+            TabDrop::Column(side) => {
+                self.take(from_side, from_pane, from_index);
+                self.columns[side as usize].panes.push(Pane { tabs: vec![tab], current: Some(tab), share: 1.0 });
+                side
+            }
+        };
+        for column in &mut self.columns {
+            column.panes.retain(|pane| !pane.tabs.is_empty());
+        }
+        if self.columns[side as usize].folded == Some(true) {
+            self.set_folded(side, false);
+        }
+    }
+
+    fn take(&mut self, side: Side, pane: usize, index: usize) {
+        self.columns[side as usize].panes[pane].tabs.remove(index);
+    }
+
+    /// Splits `area` between the picture and the panes `tabs` are in.
+    pub(in crate::app) fn layout(&mut self, spec: &GridSpec, area: Rect, tabs: &[GridTab]) -> GridLayout {
+        self.settle(tabs);
+        let page_width = area.width();
+        let mut main = area;
+        let mut columns = [None, None];
+        for side in SIDES {
+            let (column, behaviour) = (&self.columns[side as usize], &spec[side as usize]);
+            let mut panes: Vec<PaneLayout> = column
+                .panes
+                .iter()
+                .enumerate()
+                .map(|(pane, held)| PaneLayout {
+                    pane,
+                    rect: Rect::NOTHING,
+                    strip: true,
+                    fold_button: false,
+                    tabs: held.tabs.iter().filter_map(|id| tabs.iter().find(|tab| tab.id == *id && tab.shown).copied()).collect(),
+                })
+                .filter(|pane| !pane.tabs.is_empty())
+                .collect();
+            if panes.is_empty() {
+                continue;
+            }
+            let lone = |pane: &PaneLayout| matches!(pane.tabs.as_slice(), [tab] if tab.headed);
+            let folded = self.folded(spec, side, page_width) && (behaviour.keeps_strip || !panes.iter().all(lone));
+            let stacked = panes.len() > 1;
+            for pane in &mut panes {
+                pane.strip = folded || !lone(pane) || (behaviour.keeps_strip && !stacked);
+            }
+            if let Some(first) = panes.iter_mut().find(|pane| pane.strip) {
+                first.fold_button = true;
+            }
+            let (width, limits) = if folded {
+                (TAB_RAIL_WIDTH, SidebarLimits { min: TAB_RAIL_WIDTH, max: TAB_RAIL_WIDTH, ..behaviour.limits })
+            } else {
+                (column.width, behaviour.limits)
+            };
+            let split = match side {
+                Side::Left => split_left_sidebar(main, width, limits),
+                Side::Right => split_sidebar(main, width, limits),
+            };
+            let gap = behaviour.limits.gap;
+            let room = (split.sidebar.height() - gap * (panes.len() - 1) as f32).max(0.0);
+            let sizes: Vec<(f32, f32)> = panes
+                .iter()
+                .map(|pane| {
+                    let strip = if pane.strip { pane_rail_tabs_height(pane.tabs.len(), pane.fold_button) } else { 0.0 };
+                    (column.panes[pane.pane].share, strip.max(MIN_PANE_HEIGHT))
+                })
+                .collect();
+            let mut top = split.sidebar.top();
+            for (pane, height) in panes.iter_mut().zip(pane_heights(room, &sizes)) {
+                pane.rect = Rect::from_min_size(egui::pos2(split.sidebar.left(), top), egui::vec2(split.sidebar.width(), height));
+                top += height + gap;
+            }
+            main = split.main;
+            columns[side as usize] = Some(ColumnLayout { rect: split.sidebar, handle: split.handle, folded, panes });
+        }
+        GridLayout { page_width, main, columns }
+    }
+
+    /// Where `tab` let go at `at` goes; `None` leaves it where it is.
+    pub(in crate::app) fn drop_target(&self, layout: &GridLayout, tab: &str, at: egui::Pos2) -> Option<TabDrop> {
+        for side in SIDES {
+            let Some(pane) = layout.column(side).and_then(|column| column.panes.iter().find(|pane| pane.rect.contains(at))) else {
+                continue;
+            };
+            let into = |index| Some(TabDrop::Into { side, pane: pane.pane, index });
+            // On the strip: before the first tab whose middle is below.
+            if pane.strip && at.x < pane.rect.left() + TAB_RAIL_WIDTH {
+                return into((0..pane.tabs.len()).find(|&i| pane.tab_rect(i).center().y > at.y).unwrap_or(pane.tabs.len()));
+            }
+            let held = &self.columns[side as usize].panes;
+            let alone = |pane: &Pane| matches!(pane.tabs.as_slice(), [only] if *only == tab);
+            // A tab alone in this column leaves its own pane's place.
+            let room = held.len() < MAX_PANES || held.iter().any(alone);
+            if room && !alone(&held[pane.pane]) {
+                let zone = (pane.rect.height() * 0.25).min(NEW_PANE_ZONE);
+                let below = at.y > pane.rect.bottom() - zone;
+                if below || at.y < pane.rect.top() + zone {
+                    return Some(TabDrop::Split { side, pane: pane.pane, below });
+                }
+            }
+            return into(pane.tabs.len());
+        }
+        SIDES.into_iter().find(|&side| layout.column(side).is_none() && layout.edge_zone(side).contains(at)).map(TabDrop::Column)
+    }
+
+    /// Draws `layout`'s panes. `contents` draws a tab filling its `Ui`, and
+    /// returns its card's rect when the card's header can drag the tab;
+    /// `menu` draws a tab's right-click menu. What the user moves, picks,
+    /// folds and resizes is kept in `self`. `salt` tells one page's panes
+    /// from another's.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn draw(
+        &mut self,
+        ui: &mut Ui,
+        salt: &str,
+        spec: &GridSpec,
+        layout: &GridLayout,
+        tabs: &[GridTab],
+        contents: &mut dyn FnMut(&mut Ui, &GridTab) -> Option<Rect>,
+        menu: &mut dyn FnMut(&mut Ui, &'static str),
+    ) {
+        // Where each tab's drag starts: a tab in a strip, or the header of a
+        // pane's only tab.
+        let mut handles: Vec<(GridTab, Rect)> = Vec::new();
+        for side in SIDES {
+            let Some(column) = layout.column(side) else { continue };
+            if !column.folded {
+                let split = SidebarSplit { main: layout.main, handle: column.handle, sidebar: column.rect };
+                let width = &mut self.columns[side as usize].width;
+                let id = ["pane_grid_resize_left", "pane_grid_resize_right"][side as usize];
+                draw_sidebar_resize_handle(ui, &split, layout.page_width, width, spec[side as usize].limits, id);
+            }
+            for pane in &column.panes {
+                let held = &mut self.columns[side as usize].panes[pane.pane];
+                let was = held.current.filter(|id| pane.tabs.iter().any(|tab| tab.id == *id)).unwrap_or(pane.tabs[0].id);
+                let mut current = was;
+                let content = if pane.strip {
+                    let rail: Vec<_> = pane.tabs.iter().map(|tab| RailTab { tab: tab.id, icon: tab.icon, name: tab.title }).collect();
+                    let mut folded = column.folded;
+                    let id = format!("pane_grid_rail_{salt}_{}_{}", side as usize, pane.pane);
+                    let content = draw_pane_rail(ui, pane.rect, &id, &rail, &mut current, &mut folded, pane.fold_button);
+                    if current != was {
+                        held.current = Some(current);
+                    }
+                    if folded != column.folded {
+                        self.set_folded(side, folded);
+                    }
+                    handles.extend(pane.tabs.iter().enumerate().map(|(i, tab)| (*tab, pane.tab_rect(i))));
+                    content.map(|content| content.shrink(PANE_PADDING))
+                } else {
+                    Some(pane.rect)
+                };
+                let (Some(content), Some(tab)) = (content, pane.tabs.iter().find(|tab| tab.id == current)) else { continue };
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("pane_grid_pane", salt, side as usize, pane.pane))
+                        .max_rect(content)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                let card = contents(&mut child, tab);
+                // Left of the header's own controls, and inside the
+                // pane: a card's rect can start above it, over the gap.
+                if let (false, Some(card)) = (pane.strip, card) {
+                    let end = egui::pos2(card.center().x, card.top() + HEADER_HANDLE_HEIGHT);
+                    handles.push((*tab, Rect::from_min_max(card.min, end).intersect(pane.rect)));
+                }
+            }
+            // Over the panes, whose scroll areas reach into the gaps.
+            if !column.folded {
+                self.draw_dividers(ui, side, column);
+            }
+        }
+        if let Some((tab, to)) = self.drag_tabs(ui, salt, layout, &handles, menu) {
+            self.move_tab(tabs, tab, to);
+        }
+    }
+
+    /// The gaps between a column's panes: dragging one gives its room to
+    /// the pane at either side, and a double-click evens the column.
+    fn draw_dividers(&mut self, ui: &mut Ui, side: Side, column: &ColumnLayout) {
+        for (i, pair) in column.panes.windows(2).enumerate() {
+            let (upper, lower) = (&pair[0], &pair[1]);
+            let gap = Rect::from_min_max(upper.rect.left_bottom(), lower.rect.right_top());
+            let response = ui.interact(gap, ui.scope_id().with(("pane_grid_divider", side as usize, i)), egui::Sense::click_and_drag());
+            if response.hovered() || response.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                let stroke = egui::Stroke::new(2.0, foundation_group_edge());
+                ui.painter().hline(gap.left() + 4.0..=gap.right() - 4.0, gap.center().y, stroke);
+            }
+            let held = &mut self.columns[side as usize].panes;
+            if response.double_clicked() {
+                held.iter_mut().for_each(|pane| pane.share = 1.0);
+            } else if response.dragged() && response.drag_delta().y != 0.0 {
+                let both = upper.rect.height() + lower.rect.height();
+                let least = MIN_PANE_HEIGHT.min(both * 0.5);
+                let height = (upper.rect.height() + response.drag_delta().y).clamp(least, both - least);
+                for pane in &column.panes {
+                    held[pane.pane].share = pane.rect.height();
+                }
+                held[upper.pane].share = height;
+                held[lower.pane].share = both - height;
+            }
+        }
+    }
+
+    /// Lets each tab's `handles` drag it: while one drags, where it would
+    /// go shows, and a drop there is returned.
+    fn drag_tabs(
+        &self,
+        ui: &mut Ui,
+        salt: &str,
+        layout: &GridLayout,
+        handles: &[(GridTab, Rect)],
+        menu: &mut dyn FnMut(&mut Ui, &'static str),
+    ) -> Option<(&'static str, TabDrop)> {
+        let memory = egui::Id::unique(("pane_grid_dragging", salt));
+        let mut dropped = None;
+        let before = ui.data(|data| data.get_temp::<&'static str>(memory));
+        let mut dragging = before;
+        for (tab, rect) in handles {
+            // Drag only, by the primary button: a click drops the tab where
+            // it is, which picks it. Being on top, the handle hides the
+            // tab's own button from clicks, so it opens the tab's
+            // right-click menu too.
+            let response = ui.interact(*rect, ui.scope_id().with(("pane_grid_drag", salt, tab.id)), egui::Sense::drag());
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                dragging = Some(tab.id);
+            }
+            let right_clicked = response.hovered() && ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Secondary));
+            egui::Popup::menu(&response)
+                .open_memory(right_clicked.then_some(egui::SetOpenCommand::Bool(true)))
+                .at_pointer_fixed()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .style(menu_config().style)
+                .show(|ui| menu(ui, tab.id));
+            if response.drag_stopped() && dragging == Some(tab.id) {
+                if let Some(at) = response.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos()) {
+                    dropped = self.drop_target(layout, tab.id, at).map(|to| (tab.id, to));
+                }
+                dragging = None;
+            }
+        }
+        if dragging.is_some() && !ui.input(|input| input.pointer.any_down()) {
+            dragging = None;
+        }
+        if dragging != before {
+            ui.data_mut(|data| match dragging {
+                Some(tab) => {
+                    data.insert_temp(memory, tab);
+                }
+                None => data.remove::<&'static str>(memory),
+            });
+        }
+        if let (Some(tab), Some(at)) = (dragging, ui.ctx().pointer_latest_pos()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let icon = handles.iter().find(|(held, _)| held.id == tab).map(|(held, _)| held.icon);
+            paint_drop(ui, salt, layout, self.drop_target(layout, tab, at), icon, at);
+            ui.ctx().request_repaint();
+        }
+        dropped
+    }
+}
+
+/// `room` shared between panes by their `(share, least)`: none below its
+/// least while the rest can spare it.
+fn pane_heights(room: f32, sizes: &[(f32, f32)]) -> Vec<f32> {
+    let least: f32 = sizes.iter().map(|(_, least)| least).sum();
+    if least >= room {
+        return sizes.iter().map(|(_, pane)| room * pane / least.max(1.0)).collect();
+    }
+    let mut held: Vec<Option<f32>> = vec![None; sizes.len()];
+    loop {
+        // What the panes held at their least leave the others.
+        let left = room - held.iter().flatten().sum::<f32>();
+        let shares: f32 = sizes.iter().zip(&held).filter(|(_, held)| held.is_none()).map(|((share, _), _)| share).sum();
+        let of = |share: f32| left * share / shares.max(f32::MIN_POSITIVE);
+        match sizes.iter().zip(&held).position(|((share, least), held)| held.is_none() && of(*share) < *least) {
+            Some(i) => held[i] = Some(sizes[i].1),
+            None => return sizes.iter().zip(&held).map(|((share, _), held)| held.unwrap_or_else(|| of(*share))).collect(),
+        }
+    }
+}
+
+/// Where a dragged tab would go, over everything, and its icon under the
+/// pointer.
+fn paint_drop(ui: &mut Ui, salt: &str, layout: &GridLayout, target: Option<TabDrop>, icon: Option<RailIcon>, at: egui::Pos2) {
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with(("pane_grid_drop", salt))));
+    let accent = ui.visuals().selection.stroke.color;
+    let wash = ui.visuals().selection.bg_fill.gamma_multiply(0.35);
+    let outline = |rect: Rect, width: f32| {
+        painter.rect_stroke(rect.shrink(1.0), 5.0, egui::Stroke::new(width, accent), egui::StrokeKind::Inside);
+    };
+    let new_pane = |rect: Rect| {
+        painter.rect_filled(rect, 5.0, wash);
+        outline(rect, 2.0);
+    };
+    let pane_at = |side, pane| layout.column(side).and_then(|column| column.panes.iter().find(|laid| laid.pane == pane));
+    match target {
+        Some(TabDrop::Into { side, pane, index }) => {
+            if let Some(pane) = pane_at(side, pane) {
+                outline(pane.rect, 2.0);
+                if pane.strip {
+                    let slot = pane.tab_rect(index);
+                    painter.hline(slot.left()..=slot.right() - 2.0, slot.top() - 2.0, egui::Stroke::new(2.0, accent));
+                }
+            }
+        }
+        Some(TabDrop::Split { side, pane, below }) => {
+            if let Some(pane) = pane_at(side, pane) {
+                let mut half = pane.rect;
+                if below {
+                    half.min.y = pane.rect.center().y;
+                } else {
+                    half.max.y = pane.rect.center().y;
+                }
+                new_pane(half);
+            }
+        }
+        Some(TabDrop::Column(side)) => new_pane(layout.edge_zone(side)),
+        // Dropping leaves it where it was: the picture's bare edges show
+        // where a new column can go.
+        None => {
+            for side in SIDES.into_iter().filter(|&side| layout.column(side).is_none()) {
+                outline(layout.edge_zone(side), 1.0);
+            }
+        }
+    }
+    if let Some(icon) = icon {
+        let ghost = Rect::from_center_size(at + egui::vec2(14.0, 14.0), egui::vec2(28.0, 28.0));
+        painter.rect_filled(ghost, 5.0, foundation_section_bar());
+        painter.rect_stroke(ghost, 5.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        let glyph = Rect::from_center_size(ghost.center(), egui::Vec2::splat(16.0));
+        let child = ui.new_child(egui::UiBuilder::new().layer_id(painter.layer_id()).max_rect(glyph));
+        paint_rail_icon(&child, icon, glyph);
+    }
+}
+
+#[cfg(test)]
+impl GridState {
+    /// Each column's panes, `[left, right]`, as their tabs' ids.
+    pub(in crate::app) fn ids(&self) -> [Vec<Vec<&'static str>>; 2] {
+        SIDES.map(|side| self.columns[side as usize].panes.iter().map(|pane| pane.tabs.clone()).collect())
+    }
+
+    /// The tab picked in the pane `tab` is in.
+    pub(in crate::app) fn picked_beside(&self, tab: &str) -> Option<&'static str> {
+        let (side, pane, _) = self.place(tab)?;
+        self.columns[side as usize].panes[pane].current
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ui_kit::ButtonIcon;
+
+    const LIMITS: SidebarLimits = SidebarLimits { min: 200.0, max: 640.0, min_main: 320.0, gap: 8.0 };
+    const SPEC: GridSpec = [
+        ColumnSpec { limits: LIMITS, fold_below: 0.0, keeps_strip: false },
+        ColumnSpec { limits: LIMITS, fold_below: 900.0, keeps_strip: true },
+    ];
+
+    const fn tab(id: &'static str, home: Side) -> GridTab {
+        GridTab { id, title: id, icon: RailIcon::Button(ButtonIcon::Home), home, shown: true, headed: true }
+    }
+
+    const TABS: [GridTab; 4] = [tab("tree", Side::Left), tab("a", Side::Right), tab("b", Side::Right), tab("c", Side::Right)];
+
+    fn state() -> GridState {
+        GridState::new([280.0, 320.0])
+    }
+
+    fn area() -> Rect {
+        Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 800.0))
+    }
+
+    fn rects(layout: &GridLayout, side: Side) -> Vec<Rect> {
+        layout.column(side).map_or_else(Vec::new, |column| column.panes.iter().map(|pane| pane.rect).collect())
+    }
+
+    const fn split(pane: usize, below: bool) -> TabDrop {
+        TabDrop::Split { side: Side::Right, pane, below }
+    }
+
+    #[test]
+    fn a_tab_dropped_low_on_a_pane_splits_it_and_one_dropped_in_its_middle_joins_it() {
+        let mut state = state();
+        let layout = state.layout(&SPEC, area(), &TABS);
+        let right = rects(&layout, Side::Right)[0];
+        let middle = right.center();
+        let low = egui::pos2(middle.x, right.bottom() - 20.0);
+        assert_eq!(state.drop_target(&layout, "a", middle), Some(TabDrop::Into { side: Side::Right, pane: 0, index: 3 }));
+        assert_eq!(state.drop_target(&layout, "a", low), Some(split(0, true)));
+        state.move_tab(&TABS, "a", split(0, true));
+        assert_eq!(state.ids(), [vec![vec!["tree"]], vec![vec!["b", "c"], vec!["a"]]]);
+        let layout = state.layout(&SPEC, area(), &TABS);
+        let halves = rects(&layout, Side::Right);
+        assert_eq!(halves[0].height(), halves[1].height(), "the pane split in half");
+        assert_eq!(halves[0].bottom() + LIMITS.gap, halves[1].top());
+        assert_eq!(halves[1].bottom(), area().bottom());
+        let column = layout.column(Side::Right).expect("the column");
+        assert!(column.panes[0].strip && !column.panes[1].strip, "the lone tab needs no strip");
+        // And back: its pane goes, and the rest fills the column.
+        state.move_tab(&TABS, "a", TabDrop::Into { side: Side::Right, pane: 0, index: 0 });
+        assert_eq!(state.ids()[1], [["a", "b", "c"]]);
+        let whole = state.layout(&SPEC, area(), &TABS);
+        assert_eq!(rects(&whole, Side::Right), [right]);
+    }
+
+    #[test]
+    fn a_column_takes_three_panes_and_no_more() {
+        let mut state = state();
+        state.layout(&SPEC, area(), &TABS);
+        state.move_tab(&TABS, "a", split(0, true));
+        state.move_tab(&TABS, "b", split(0, true));
+        assert_eq!(state.ids()[1], [["c"], ["b"], ["a"]]);
+        let layout = state.layout(&SPEC, area(), &TABS);
+        let top = rects(&layout, Side::Right)[0];
+        let above = egui::pos2(top.center().x, top.top() + 5.0);
+        assert_eq!(state.drop_target(&layout, "tree", above), Some(TabDrop::Into { side: Side::Right, pane: 0, index: 1 }), "full: it joins");
+        // One of the three moves to another place in the stack.
+        assert_eq!(state.drop_target(&layout, "a", above), Some(split(0, false)));
+        state.move_tab(&TABS, "a", split(0, false));
+        assert_eq!(state.ids()[1], [["a"], ["c"], ["b"]]);
+        // Dropped on its own pane, a lone tab stays.
+        let layout = state.layout(&SPEC, area(), &TABS);
+        let own = state.drop_target(&layout, "a", above).expect("its own pane");
+        let before = state.ids();
+        state.move_tab(&TABS, "a", own);
+        assert_eq!(state.ids(), before);
+    }
+
+    #[test]
+    fn a_tab_with_nothing_to_show_keeps_its_place() {
+        let mut state = state();
+        state.layout(&SPEC, area(), &TABS);
+        let mut tabs = TABS;
+        tabs[1].shown = false;
+        let layout = state.layout(&SPEC, area(), &tabs);
+        let shown: Vec<_> = layout.column(Side::Right).expect("the column").panes[0].tabs.iter().map(|tab| tab.id).collect();
+        assert_eq!(shown, ["b", "c"]);
+        // "c" moves before "b", the first shown: "a" is still where it was.
+        state.move_tab(&tabs, "c", TabDrop::Into { side: Side::Right, pane: 0, index: 0 });
+        assert_eq!(state.ids()[1], [["a", "c", "b"]]);
+        // A pane whose only tab is not shown takes no room.
+        state.move_tab(&TABS, "a", split(0, false));
+        assert_eq!(rects(&state.layout(&SPEC, area(), &TABS), Side::Right).len(), 2);
+        assert_eq!(rects(&state.layout(&SPEC, area(), &tabs), Side::Right).len(), 1);
+        // A tab the page gains takes its place among the others.
+        let mut late = self::state();
+        late.layout(&SPEC, area(), &[TABS[0], TABS[1], TABS[3]]);
+        late.layout(&SPEC, area(), &TABS);
+        assert_eq!(late.ids()[1], [["a", "b", "c"]]);
+    }
+
+    #[test]
+    fn a_stacked_column_folds_to_a_strip_for_each_pane_with_one_fold_button() {
+        let mut state = state();
+        state.layout(&SPEC, area(), &TABS);
+        state.move_tab(&TABS, "a", split(0, true));
+        state.set_folded(Side::Right, true);
+        let layout = state.layout(&SPEC, area(), &TABS);
+        let column = layout.column(Side::Right).expect("the column");
+        assert!(column.folded && column.rect.width() == TAB_RAIL_WIDTH);
+        let strips: Vec<_> = column.panes.iter().map(|pane| (pane.strip, pane.fold_button)).collect();
+        assert_eq!(strips, [(true, true), (true, false)]);
+        // A left column of lone cards has no strip to fold to.
+        state.set_folded(Side::Left, true);
+        assert!(!state.layout(&SPEC, area(), &TABS).column(Side::Left).expect("the tree").folded);
+    }
+
+    #[test]
+    fn panes_share_the_height_and_keep_their_least() {
+        assert_eq!(pane_heights(600.0, &[(1.0, 120.0), (2.0, 120.0)]), [200.0, 400.0]);
+        assert_eq!(pane_heights(600.0, &[(1.0, 120.0), (99.0, 120.0)]), [120.0, 480.0]);
+        assert_eq!(pane_heights(600.0, &[(1.0, 120.0), (1.0, 120.0), (98.0, 120.0)]), [120.0, 120.0, 360.0]);
+        // Too short for every least: shared out by it.
+        assert_eq!(pane_heights(150.0, &[(1.0, 200.0), (9.0, 100.0)]), [100.0, 50.0]);
+    }
+}

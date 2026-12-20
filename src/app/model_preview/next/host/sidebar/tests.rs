@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::app::ui_kit::dock::TAB_RAIL_WIDTH;
+use crate::app::ui_kit::pane_grid::TabDrop;
 
 fn alpha_body(ui: &mut Ui, _cx: &mut CardCx<'_, '_>) {
     ui.label("alpha body");
@@ -106,7 +107,7 @@ impl Harness {
         registry: &[CardDef],
         width: f32,
         events: Vec<egui::Event>,
-    ) -> (egui::FullOutput, SidebarOutput, SidebarLayout) {
+    ) -> (egui::FullOutput, SidebarOutput, GridLayout) {
         self.time += 1.0 / 60.0;
         let mut out = SidebarOutput::default();
         let mut layout_out = None;
@@ -125,8 +126,7 @@ impl Harness {
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let page = ui.max_rect();
-                    let state = with_tab_state::<SidebarState, _>(ui.ctx(), key, |state| state.clone());
-                    let layout = layout_for(&state, page, registry, game);
+                    let layout = with_tab_state::<SidebarState, _>(ui.ctx(), key, |state| layout(state, page, registry, game));
                     let mut cx = CardCx {
                         ctx: ui.ctx().clone(),
                         tab_key: key,
@@ -136,7 +136,7 @@ impl Harness {
                         view: &mut view,
                         edit: None,
                         revealed: false,
-                                requests: &mut requests,
+                        requests: &mut requests,
                     };
                     out = draw_sidebar(ui, &layout, registry, &mut cx);
                     layout_out = Some(layout);
@@ -191,6 +191,20 @@ impl Harness {
     }
 }
 
+/// The right column, and the left.
+fn right(layout: &GridLayout) -> &crate::app::ui_kit::pane_grid::ColumnLayout {
+    layout.column(Side::Right).expect("a right column")
+}
+
+fn left(layout: &GridLayout) -> &crate::app::ui_kit::pane_grid::ColumnLayout {
+    layout.column(Side::Left).expect("a left column")
+}
+
+/// Into the first pane of `side`, before its `index`th tab.
+fn into(side: Side, index: usize) -> TabDrop {
+    TabDrop::Into { side, pane: 0, index }
+}
+
 fn painted(output: &egui::FullOutput, text: &str) -> bool {
     crate::app::painted_texts(output).iter().any(|(painted, _)| painted == text)
 }
@@ -207,7 +221,7 @@ fn one_tab_shows_at_a_time_and_each_scenario_tab_keeps_its_own() {
     assert!(!painted(&output, "beta body"), "one card at a time");
     // The strip's second tab, under the fold button and its rule.
     let (_, _, layout) = h.frame("a", H3, REGISTRY_UNDER_TEST, WIDE, Vec::new());
-    let beta_tab = egui::pos2(layout.side.left() + TAB_RAIL_WIDTH * 0.5, layout.side.top() + 43.0 + 34.0 + 15.0);
+    let beta_tab = egui::pos2(right(&layout).rect.left() + TAB_RAIL_WIDTH * 0.5, right(&layout).rect.top() + 43.0 + 34.0 + 15.0);
     h.click("a", H3, REGISTRY_UNDER_TEST, WIDE, beta_tab);
     let output = h.settle("a", H3, REGISTRY_UNDER_TEST, WIDE);
     assert!(painted(&output, "beta body") && !painted(&output, "alpha body"), "its tab picked it");
@@ -226,27 +240,28 @@ fn the_hierarchy_sits_in_the_left_pane_beside_the_tabs() {
     let output = h.settle("a", H3, registry, WIDE);
     let (_, out, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
     assert!(painted(&output, "left body") && painted(&output, "alpha body"), "the left pane and the first tab both show");
-    let (pane, _) = layout.left.expect("a left pane");
-    assert!(pane.right() < layout.main.left() && layout.main.right() < layout.side.left(), "left pane, view, sidebar");
+    let pane = left(&layout).rect;
+    assert!(pane.right() < layout.main.left() && layout.main.right() < right(&layout).rect.left(), "left pane, view, sidebar");
     let left = out.cards.iter().find(|(id, _)| *id == CardId::HIERARCHY).map(|(_, rect)| *rect).expect("drawn");
     assert!(pane.contains(left.center()) && left.left() >= pane.left() && left.right() <= pane.right(), "in its pane");
-    assert_eq!(h.state("a").tabs(registry, H3).iter().map(|tab| tab.id).collect::<Vec<_>>(), [ALPHA.id.0, BETA.id.0], "not a tab");
+    let names: Vec<_> = right(&layout).panes[0].tabs.iter().map(|tab| tab.id).collect();
+    assert_eq!(names, [ALPHA.id.0, BETA.id.0], "not a tab of the right column");
     // Control: hidden, the pane goes and the view takes the room.
     with_tab_state::<SidebarState, _>(&h.ctx, "a", |state| state.set_hidden(CardId::HIERARCHY, true));
     let (_, _, hidden) = h.frame("a", H3, registry, WIDE, Vec::new());
-    assert!(hidden.left.is_none() && hidden.main.left() < layout.main.left());
+    assert!(hidden.column(Side::Left).is_none() && hidden.main.left() < layout.main.left());
 }
 
 #[test]
 fn a_card_the_game_lacks_is_absent() {
-    let ids = |game| SidebarState::default().tabs(REGISTRY_UNDER_TEST, game).iter().map(|tab| tab.id).collect::<Vec<_>>();
+    let ids = |game| SidebarState::default().every_tab(REGISTRY_UNDER_TEST, game).iter().map(|tab| tab.id).collect::<Vec<_>>();
     assert_eq!(ids(H3), [ALPHA.id.0, BETA.id.0], "absent on Halo 3, not greyed");
     // Control: Halo 4 and H2AMP have it, and draw it on its tab.
     let mut h = Harness::new();
     for game in [GameId::Halo4, GameId::Halo2Amp] {
         assert!(ids(Some(game)).contains(&HALO4_ONLY.id.0), "{game:?} has it");
         let key = format!("{game:?}");
-        with_tab_state::<SidebarState, _>(&h.ctx, &key, |state| state.tab = Some(HALO4_ONLY.id.0));
+        with_tab_state::<SidebarState, _>(&h.ctx, &key, |state| state.show_tab(REGISTRY_UNDER_TEST, Some(game), HALO4_ONLY.id.0, WIDE));
         let output = h.settle(&key, Some(game), REGISTRY_UNDER_TEST, WIDE);
         assert!(painted(&output, "Halo 4 only") && painted(&output, "halo 4 body"), "{game:?} shows it");
     }
@@ -261,7 +276,7 @@ fn a_card_that_needs_the_level_waits_for_it() {
     assert!(painted(&output, "Waiting for the level…"));
     assert!(!painted(&output, "beta body"), "its body waits");
     // Control: the card that does not need the level draws its body.
-    with_tab_state::<SidebarState, _>(&h.ctx, "a", |state| state.tab = Some(ALPHA.id.0));
+    with_tab_state::<SidebarState, _>(&h.ctx, "a", |state| state.show_tab(&[WAITS, ALPHA], H3, ALPHA.id.0, WIDE));
     let output = h.settle("a", H3, &[WAITS, ALPHA], WIDE);
     assert!(painted(&output, "alpha body"));
 }
@@ -271,19 +286,20 @@ fn a_narrow_page_folds_to_the_tab_strip_unless_the_tab_says_otherwise() {
     let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(NARROW, 600.0));
     let wide = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDE, 600.0));
     let mut state = SidebarState::default();
-    let narrow = layout(&state, area);
-    assert!(narrow.rail);
-    assert_eq!(narrow.side.width(), TAB_RAIL_WIDTH);
-    assert_eq!(narrow.main.right(), narrow.handle.left());
+    let layout = |state: &mut SidebarState, page| super::layout(state, page, REGISTRY, H3);
+    let narrow = layout(&mut state, area);
+    assert!(right(&narrow).folded);
+    assert_eq!(right(&narrow).rect.width(), TAB_RAIL_WIDTH);
+    assert_eq!(narrow.main.right(), right(&narrow).handle.left());
     // Control: a wide page has the sidebar at its width.
-    let split = layout(&state, wide);
-    assert!(!split.rail);
-    assert_eq!(split.side.width(), DEFAULT_WIDTH);
+    let split = layout(&mut state, wide);
+    assert!(!right(&split).folded);
+    assert_eq!(right(&split).rect.width(), DEFAULT_WIDTH);
     // The tab's choice overrides the width, both ways.
-    state.rail = Some(false);
-    assert!(!layout(&state, area).rail);
-    state.rail = Some(true);
-    assert!(layout(&state, wide).rail);
+    state.grid.set_folded(Side::Right, false);
+    assert!(!right(&layout(&mut state, area)).folded);
+    state.grid.set_folded(Side::Right, true);
+    assert!(right(&layout(&mut state, wide)).folded);
 }
 
 #[test]
@@ -294,7 +310,8 @@ fn a_folded_sidebar_shows_no_card_and_a_revealed_one_unfolds_it() {
     reveal(&h.ctx, "a", BETA.id);
     let output = h.settle("a", H3, REGISTRY_UNDER_TEST, NARROW);
     assert!(painted(&output, "beta body"), "unfolded on its tab");
-    assert_eq!((h.state("a").rail, h.state("a").tab), (Some(false), Some(BETA.id.0)));
+    assert!(!h.state("a").rail_on(NARROW));
+    assert_eq!(h.state("a").grid.picked_beside(BETA.id.0), Some(BETA.id.0));
 }
 
 #[test]
@@ -321,16 +338,14 @@ fn a_groups_cards_share_one_tab_where_its_first_card_is() {
     let registry =
         &[card(CardId::LEVEL, "Level"), ALPHA, card(CardId::LAYERS, "Layers"), card(CardId::LOG, "Log")];
     let mut state = SidebarState::default();
-    let tabs = state.tabs(registry, H3);
+    let tabs = state.every_tab(registry, H3);
     let ids: Vec<_> = tabs.iter().map(|tab| (tab.id, tab.cards.iter().map(|card| card.id.0).collect::<Vec<_>>())).collect();
     assert_eq!(ids, [("view", vec!["level", "layers"]), ("alpha", vec!["alpha"]), ("log", vec!["log"])]);
     assert_eq!(tabs[0].title, "View");
-    // A hidden card leaves its group's tab to the rest.
+    // A hidden card leaves its group's tab to the rest, where it was.
     state.set_hidden(CardId::LEVEL, true);
-    let tabs = state.tabs(registry, H3);
-    let view = tabs.iter().find(|tab| tab.id == "view").expect("the View tab");
-    assert_eq!(view.cards.iter().map(|card| card.id).collect::<Vec<_>>(), [CardId::LAYERS]);
-    assert_eq!(tabs[0].id, "alpha", "the tab moves to where its first shown card is");
+    let layout = layout(&mut state, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDE, 600.0)), registry, H3);
+    assert_eq!(right(&layout).panes[0].tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(), ["view", "alpha", "log"]);
     // Both draw, stacked, in the one tab.
     let mut h = Harness::new();
     let output = h.settle("a", H3, registry, WIDE);
@@ -381,23 +396,19 @@ fn ids(tabs: &[SidebarTab<'_>]) -> Vec<&'static str> {
 fn tabs_move_within_a_pane_and_between_panes() {
     let registry = &[LEFT, ALPHA, BETA];
     let mut state = SidebarState::default();
-    let [left, right] = state.sides(registry, H3);
-    assert_eq!((ids(&left), ids(&right)), (vec!["hierarchy"], vec!["alpha", "beta"]), "the Hierarchy starts on the left");
-    // Reordered in its strip.
-    state.move_tab(registry, H3, "beta", Side::Right, 0);
-    assert_eq!(ids(&state.sides(registry, H3)[1]), ["beta", "alpha"]);
+    // Reordered in its strip; the Hierarchy starts on the left.
+    state.move_tab(registry, H3, "beta", into(Side::Right, 0));
+    assert_eq!(state.grid.ids(), [[["hierarchy"].as_slice()], [["beta", "alpha"].as_slice()]]);
     // Moved to the left pane, where it shows.
-    state.move_tab(registry, H3, "alpha", Side::Left, 1);
-    let [left, right] = state.sides(registry, H3);
-    assert_eq!((ids(&left), ids(&right)), (vec!["hierarchy", "alpha"], vec!["beta"]));
-    assert_eq!(state.left_tab, Some("alpha"));
+    state.move_tab(registry, H3, "alpha", into(Side::Left, 1));
+    assert_eq!(state.grid.ids(), [[["hierarchy", "alpha"].as_slice()], [["beta"].as_slice()]]);
+    assert_eq!(state.grid.picked_beside("alpha"), Some("alpha"));
     // Down its own strip: before the tab now past its end.
-    state.move_tab(registry, H3, "hierarchy", Side::Left, 2);
-    assert_eq!(ids(&state.sides(registry, H3)[0]), ["alpha", "hierarchy"]);
+    state.move_tab(registry, H3, "hierarchy", into(Side::Left, 2));
+    assert_eq!(state.grid.ids()[0], [["alpha", "hierarchy"]]);
     // The Hierarchy to the right, after the rest.
-    state.move_tab(registry, H3, "hierarchy", Side::Right, 9);
-    let [left, right] = state.sides(registry, H3);
-    assert_eq!((ids(&left), ids(&right)), (vec!["alpha"], vec!["beta", "hierarchy"]));
+    state.move_tab(registry, H3, "hierarchy", into(Side::Right, 9));
+    assert_eq!(state.grid.ids(), [[["alpha"].as_slice()], [["beta", "hierarchy"].as_slice()]]);
 }
 
 /// The Windows menu and a tab's right-click menu list every tab and every
@@ -409,7 +420,9 @@ fn every_tab_keeps_its_hidden_cards_in_the_panes_order() {
     let mut state = SidebarState::default();
     state.set_hidden(CardId::LEVEL, true);
     state.set_hidden(CardId::LAYERS, true);
-    assert!(state.tabs(registry, H3).iter().all(|tab| tab.id != "view"), "every View card hidden: its tab goes");
+    let page = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDE, 600.0));
+    let layout = layout(&mut state, page, registry, H3);
+    assert!(right(&layout).panes[0].tabs.iter().all(|tab| tab.id != "view"), "every View card hidden: its tab goes");
     let every = state.every_tab(registry, H3);
     let cards = |tab: &SidebarTab<'_>| tab.cards.iter().map(|card| card.id.0).collect::<Vec<_>>();
     let listed: Vec<_> = every.iter().map(|tab| (tab.id, cards(tab))).collect();
@@ -420,31 +433,34 @@ fn every_tab_keeps_its_hidden_cards_in_the_panes_order() {
     );
     assert_eq!(every[1].title, "View");
     // A tab dragged to the left pane is listed with it.
-    state.move_tab(registry, H3, "alpha", Side::Left, 0);
+    state.move_tab(registry, H3, "alpha", into(Side::Left, 0));
     assert_eq!(ids(&state.every_tab(registry, H3)), ["alpha", "hierarchy", "view"]);
 }
 
 #[test]
-fn a_pane_with_no_tabs_goes_and_one_with_several_gets_a_strip() {
+fn a_column_with_no_tabs_goes_and_a_pane_of_several_gets_a_strip() {
     let registry = &[LEFT, ALPHA, BETA];
     let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDE, 600.0));
     let mut state = SidebarState::default();
-    let start = layout_for(&state, area, registry, H3);
-    assert!(start.left.is_some() && !start.left_rail && start.right, "the Hierarchy alone on the left: no strip");
-    state.move_tab(registry, H3, "alpha", Side::Left, 1);
-    assert!(layout_for(&state, area, registry, H3).left_rail, "two tabs on the left: a strip");
-    // Every tab on the right: no left pane.
+    let start = layout(&mut state, area, registry, H3);
+    assert!(!left(&start).panes[0].strip && right(&start).panes[0].strip, "the Hierarchy alone on the left: no strip");
+    state.move_tab(registry, H3, "alpha", into(Side::Left, 1));
+    let both = layout(&mut state, area, registry, H3);
+    assert!(left(&both).panes[0].strip, "two tabs on the left: a strip");
+    assert!(right(&both).panes[0].strip, "the right column keeps its own for one tab, to fold by");
+    // Every tab on the right: no left column.
     for tab in ["alpha", "hierarchy"] {
-        state.move_tab(registry, H3, tab, Side::Right, 9);
+        state.move_tab(registry, H3, tab, into(Side::Right, 9));
     }
-    let right_only = layout_for(&state, area, registry, H3);
-    assert!(right_only.left.is_none() && right_only.main.left() == area.left());
+    let right_only = layout(&mut state, area, registry, H3);
+    assert!(right_only.column(Side::Left).is_none() && right_only.main.left() == area.left());
     // Control: every tab on the left, and the view reaches the right edge.
-    for tab in ["alpha", "beta", "hierarchy"] {
-        state.move_tab(registry, H3, tab, Side::Left, 9);
+    state.move_tab(registry, H3, "alpha", TabDrop::Column(Side::Left));
+    for tab in ["beta", "hierarchy"] {
+        state.move_tab(registry, H3, tab, into(Side::Left, 9));
     }
-    let left_only = layout_for(&state, area, registry, H3);
-    assert!(!left_only.right && left_only.main.right() == area.right());
+    let left_only = layout(&mut state, area, registry, H3);
+    assert!(left_only.column(Side::Right).is_none() && left_only.main.right() == area.right());
 }
 
 #[test]
@@ -452,23 +468,22 @@ fn a_drop_lands_by_where_it_is_let_go() {
     let registry = &[LEFT, ALPHA, BETA];
     let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDE, 600.0));
     let mut state = SidebarState::default();
-    let layout = layout_for(&state, area, registry, H3);
-    let counts = [1, 2];
+    let start = layout(&mut state, area, registry, H3);
+    let drop = |state: &SidebarState, layout: &GridLayout, at| state.grid.drop_target(layout, "alpha", at);
     // On the right's strip: before the tab under the pointer's lower half.
-    let second = crate::app::ui_kit::dock::tab_rail_tab_rect(layout.side, 1);
-    assert_eq!(drop_target(&layout, counts, second.center() + egui::vec2(0.0, -4.0)), Some((Side::Right, 1)));
-    assert_eq!(drop_target(&layout, counts, second.center() + egui::vec2(0.0, 4.0)), Some((Side::Right, 2)));
-    // Anywhere on the left pane of one tab: after it.
-    let (pane, _) = layout.left.expect("a left pane");
-    assert_eq!(drop_target(&layout, counts, pane.center()), Some((Side::Left, 1)));
-    // The view: nowhere, while both panes are there.
-    assert_eq!(drop_target(&layout, counts, layout.main.center()), None);
-    assert_eq!(drop_target(&layout, counts, layout.main.left_center() + egui::vec2(10.0, 0.0)), None);
-    // With no left pane, the view's left edge makes one.
-    state.move_tab(registry, H3, "hierarchy", Side::Right, 9);
-    let layout = layout_for(&state, area, registry, H3);
-    assert_eq!(drop_target(&layout, [0, 3], layout.main.left_center() + egui::vec2(10.0, 0.0)), Some((Side::Left, 0)));
-    assert_eq!(drop_target(&layout, [0, 3], layout.main.center()), None);
+    let second = right(&start).panes[0].tab_rect(1).center();
+    assert_eq!(drop(&state, &start, second + egui::vec2(0.0, -4.0)), Some(into(Side::Right, 1)));
+    assert_eq!(drop(&state, &start, second + egui::vec2(0.0, 4.0)), Some(into(Side::Right, 2)));
+    // The middle of the left pane of one tab: after it.
+    assert_eq!(drop(&state, &start, left(&start).rect.center()), Some(into(Side::Left, 1)));
+    // The view: nowhere, while both columns are there.
+    assert_eq!(drop(&state, &start, start.main.center()), None);
+    assert_eq!(drop(&state, &start, start.main.left_center() + egui::vec2(10.0, 0.0)), None);
+    // With no left column, the view's left edge makes one.
+    state.move_tab(registry, H3, "hierarchy", into(Side::Right, 9));
+    let no_left = layout(&mut state, area, registry, H3);
+    assert_eq!(drop(&state, &no_left, no_left.main.left_center() + egui::vec2(10.0, 0.0)), Some(TabDrop::Column(Side::Left)));
+    assert_eq!(drop(&state, &no_left, no_left.main.center()), None);
 }
 
 #[test]
@@ -477,20 +492,43 @@ fn dragging_a_tab_onto_the_left_pane_moves_it_there() {
     let registry = &[LEFT, ALPHA, BETA];
     h.settle("a", H3, registry, WIDE);
     let (_, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
-    let beta = crate::app::ui_kit::dock::tab_rail_tab_rect(layout.side, 1).center();
-    let (pane, _) = layout.left.expect("a left pane");
-    h.drag("a", H3, registry, WIDE, beta, pane.center());
-    let state = h.state("a");
-    let [left, right] = state.sides(registry, H3);
-    assert_eq!((ids(&left), ids(&right)), (vec!["hierarchy", "beta"], vec!["alpha"]));
+    h.drag("a", H3, registry, WIDE, right(&layout).panes[0].tab_rect(1).center(), left(&layout).rect.center());
+    assert_eq!(h.state("a").grid.ids(), [[["hierarchy", "beta"].as_slice()], [["alpha"].as_slice()]]);
     let (output, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
-    assert!(layout.left_rail, "the left pane has a strip now");
+    assert!(left(&layout).panes[0].strip, "the left pane has a strip now");
     assert!(painted(&output, "beta body"), "shown in the left pane");
     // Control: a click on a tab still only picks it.
-    let (_, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
-    let first_left = crate::app::ui_kit::dock::tab_rail_tab_rect(layout.left.expect("pane").0, 0).center();
-    h.click("a", H3, registry, WIDE, first_left);
+    h.click("a", H3, registry, WIDE, left(&layout).panes[0].tab_rect(0).center());
     let state = h.state("a");
-    assert_eq!(state.left_tab, Some("hierarchy"));
-    assert_eq!(ids(&state.sides(registry, H3)[0]), ["hierarchy", "beta"], "not moved");
+    assert_eq!(state.grid.picked_beside("hierarchy"), Some("hierarchy"));
+    assert_eq!(state.grid.ids()[0], [["hierarchy", "beta"]], "not moved");
+}
+
+/// A tab dropped low on the right column goes under it, both showing at
+/// once; its card's header drags it back, and the gap between the two
+/// drags their heights.
+#[test]
+fn dragging_a_tab_to_the_bottom_of_a_column_stacks_it() {
+    let mut h = Harness::new();
+    let registry = &[LEFT, ALPHA, BETA];
+    h.settle("a", H3, registry, WIDE);
+    let (_, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
+    let column = right(&layout).rect;
+    h.drag("a", H3, registry, WIDE, right(&layout).panes[0].tab_rect(1).center(), egui::pos2(column.center().x, column.bottom() - 20.0));
+    assert_eq!(h.state("a").grid.ids()[1], [["alpha"], ["beta"]]);
+    let output = h.settle("a", H3, registry, WIDE);
+    assert!(painted(&output, "alpha body") && painted(&output, "beta body"), "both show");
+    // The gap, dragged down.
+    let (_, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
+    let [upper, lower] = [0, 1].map(|i| right(&layout).panes[i].rect);
+    let gap = egui::pos2(column.center().x, (upper.bottom() + lower.top()) * 0.5);
+    h.drag("a", H3, registry, WIDE, gap, gap + egui::vec2(0.0, 60.0));
+    let (_, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
+    let taller = right(&layout).panes[0].rect;
+    assert!((taller.height() - upper.height() - 60.0).abs() < 8.0, "{} from {}", taller.height(), upper.height());
+    assert_eq!(right(&layout).panes[1].rect.bottom(), column.bottom());
+    // Back by its header, onto the first pane.
+    let header = right(&layout).panes[1].rect.min + egui::vec2(40.0, 14.0);
+    h.drag("a", H3, registry, WIDE, header, taller.center());
+    assert_eq!(h.state("a").grid.ids()[1], [["alpha", "beta"]]);
 }

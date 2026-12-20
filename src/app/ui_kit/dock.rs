@@ -178,6 +178,8 @@ pub(in crate::app) const TAB_RAIL_WIDTH: f32 = 34.0;
 const TAB_RAIL_TAB: f32 = 30.0;
 /// The room left of each tab, and between tabs.
 const TAB_RAIL_INSET: f32 = 4.0;
+/// What the strip's fold button and the line below it take.
+const FOLD_BUTTON_HEIGHT: f32 = TAB_RAIL_TAB + 2.0 * TAB_RAIL_INSET + 1.0;
 
 /// What a tab's button shows.
 #[derive(Clone, Copy, Debug)]
@@ -204,13 +206,18 @@ pub(in crate::app) fn split_tabbed_sidebar(area: Rect, width: f32, limits: Sideb
     }
 }
 
-/// Where [`draw_tab_rail`] draws the `index`th tab of a sidebar in
-/// `sidebar`: under its fold button and the line below it.
-pub(in crate::app) fn tab_rail_tab_rect(sidebar: Rect, index: usize) -> Rect {
-    let rail = Rect::from_min_size(sidebar.min, egui::vec2(TAB_RAIL_WIDTH, sidebar.height())).shrink(0.5);
-    let first = rail.top() + TAB_RAIL_INSET + TAB_RAIL_TAB + TAB_RAIL_INSET + TAB_RAIL_INSET + 1.0;
+/// Where [`draw_pane_rail`] draws the `index`th tab of a pane in `pane`:
+/// under its fold button and the line below it, if it has them.
+pub(in crate::app) fn pane_rail_tab_rect(pane: Rect, index: usize, fold_button: bool) -> Rect {
+    let rail = Rect::from_min_size(pane.min, egui::vec2(TAB_RAIL_WIDTH, pane.height())).shrink(0.5);
+    let first = rail.top() + TAB_RAIL_INSET + if fold_button { FOLD_BUTTON_HEIGHT } else { 0.0 };
     let y = first + index as f32 * (TAB_RAIL_TAB + TAB_RAIL_INSET);
     Rect::from_min_max(egui::pos2(rail.left() + TAB_RAIL_INSET, y), egui::pos2(rail.right() + 0.5, y + TAB_RAIL_TAB))
+}
+
+/// How tall a strip of `tabs` tabs is.
+pub(in crate::app) fn pane_rail_tabs_height(tabs: usize, fold_button: bool) -> f32 {
+    1.0 + TAB_RAIL_INSET + if fold_button { FOLD_BUTTON_HEIGHT } else { 0.0 } + tabs as f32 * (TAB_RAIL_TAB + TAB_RAIL_INSET)
 }
 
 /// What a tabbed sidebar in `sidebar` leaves its tab: inside the border,
@@ -233,6 +240,20 @@ pub(in crate::app) fn draw_tab_rail<T: Copy + PartialEq>(
     current: &mut T,
     folded: &mut bool,
 ) -> Option<Rect> {
+    draw_pane_rail(ui, sidebar, id_salt, tabs, current, folded, true)
+}
+
+/// [`draw_tab_rail`] for one pane of a column that may stack several: only
+/// one of them has the `fold_button`, which folds them all.
+pub(in crate::app) fn draw_pane_rail<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    sidebar: Rect,
+    id_salt: &str,
+    tabs: &[RailTab<T>],
+    current: &mut T,
+    folded: &mut bool,
+    fold_button: bool,
+) -> Option<Rect> {
     let radius = crate::app::editor::fields::FOUNDATION_CONTAINER_RADIUS;
     let edge = egui::Stroke::new(1.0, foundation_group_edge());
     let painter = ui.painter();
@@ -248,14 +269,15 @@ pub(in crate::app) fn draw_tab_rail<T: Copy + PartialEq>(
         Rect::from_min_max(egui::pos2(rail.left() + TAB_RAIL_INSET, y), egui::pos2(rail.right() + 0.5, y + TAB_RAIL_TAB))
     };
     let mut y = rail.top() + TAB_RAIL_INSET;
-    let tip = if *folded { "Show the sidebar" } else { "Hide the sidebar" };
-    let fold = RailIcon::Button(super::ButtonIcon::NavigationPaneRight);
-    if rail_button(ui, at(y), (id_salt, "fold"), fold, tip, false).clicked() {
-        *folded = !*folded;
+    if fold_button {
+        let tip = if *folded { "Show the sidebar" } else { "Hide the sidebar" };
+        let fold = RailIcon::Button(super::ButtonIcon::NavigationPaneRight);
+        if rail_button(ui, at(y), (id_salt, "fold"), fold, tip, false).clicked() {
+            *folded = !*folded;
+        }
+        ui.painter().hline(rail.left() + 6.0..=rail.right() - 6.0, y + TAB_RAIL_TAB + TAB_RAIL_INSET, edge);
+        y += FOLD_BUTTON_HEIGHT;
     }
-    y += TAB_RAIL_TAB + TAB_RAIL_INSET;
-    ui.painter().hline(rail.left() + 6.0..=rail.right() - 6.0, y, edge);
-    y += TAB_RAIL_INSET + 1.0;
     let mut open = None;
     for tab in tabs {
         let picked = *current == tab.tab && !*folded;
@@ -337,6 +359,12 @@ fn rail_button(
         painter.rect_filled(rect.with_max_x(rect.right() - TAB_RAIL_INSET), f32::from(radius) - 1.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
     let glyph = Rect::from_center_size(egui::pos2(rect.center().x - if picked { 0.0 } else { TAB_RAIL_INSET * 0.5 }, rect.center().y), egui::Vec2::splat(16.0));
+    paint_rail_icon(ui, icon, glyph);
+    response
+}
+
+/// A tab's icon, in `glyph`.
+pub(in crate::app) fn paint_rail_icon(ui: &Ui, icon: RailIcon, glyph: Rect) {
     match icon {
         RailIcon::Button(icon) => super::paint_button_icon_at(ui, icon, glyph, super::text_dark()),
         RailIcon::Tag(group) => super::tag_icons::paint_tag_icon_at(
@@ -346,5 +374,4 @@ fn rail_button(
             glyph,
         ),
     }
-    response
 }

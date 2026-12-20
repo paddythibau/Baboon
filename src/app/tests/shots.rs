@@ -1655,17 +1655,27 @@ fn app_on_wgpu_draws_a_scenario_through_route_a() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    // `BABOON_APP_MOVE=<tab>:<left|right>,…` drags tabs to those panes, in
-    // order (`view:left`, `hierarchy:right`).
+    // `BABOON_APP_MOVE=<tab>:<place>,…` moves tabs in order: `left` or
+    // `right` joins that column's first pane (`view:left`), and a tab's
+    // name goes in a pane of its own under that tab's (`log:properties`).
     if let Ok(moves) = std::env::var("BABOON_APP_MOVE") {
         let key = entry_ending_with(&entries, &scenario_leaf).key.clone();
         let sidebar = host::sidebar::REGISTRY;
         crate::app::model_preview::next::host::state::with_tab_state::<host::sidebar::SidebarState, _>(&h.ctx.clone(), &key, |state| {
             for spec in moves.split(',') {
-                let (tab, side) = spec.split_once(':').expect("tab:side");
-                let side = if side == "left" { host::sidebar::Side::Left } else { host::sidebar::Side::Right };
+                use crate::app::ui_kit::pane_grid::{Side, TabDrop};
+                let (tab, place) = spec.split_once(':').expect("tab:place");
+                let into = |side| TabDrop::Into { side, pane: 0, index: usize::MAX };
+                let to = match place {
+                    "left" => into(Side::Left),
+                    "right" => into(Side::Right),
+                    other => {
+                        let (side, pane, _) = state.grid.place(other).expect("a tab with a place");
+                        TabDrop::Split { side, pane, below: true }
+                    }
+                };
                 let tab: &'static str = Box::leak(tab.to_owned().into_boxed_str());
-                state.move_tab(sidebar, Some(game), tab, side, usize::MAX);
+                state.move_tab(sidebar, Some(game), tab, to);
             }
         });
         for _ in 0..30 {
@@ -1705,7 +1715,9 @@ fn app_on_wgpu_draws_a_scenario_through_route_a() {
             // `BABOON_APP_TAB=<tab>` shows that right-pane tab (`properties`).
             if let Ok(tab) = std::env::var("BABOON_APP_TAB") {
                 let tab: &'static str = Box::leak(tab.into_boxed_str());
-                crate::app::model_preview::next::host::state::with_tab_state::<host::sidebar::SidebarState, _>(&h.ctx.clone(), &key, |state| state.tab = Some(tab));
+                crate::app::model_preview::next::host::state::with_tab_state::<host::sidebar::SidebarState, _>(&h.ctx.clone(), &key, |state| {
+                    state.show_tab(host::sidebar::REGISTRY, Some(game), tab, f32::INFINITY);
+                });
             }
             // A placement a resource tag holds waits for that tag to be read.
             let started = Instant::now();
@@ -1743,18 +1755,17 @@ fn app_on_wgpu_draws_a_scenario_through_route_a() {
         // view drawn.
         let mut page = h.tag_page_rect(kit, &key);
         let drawn = h.paint_callback_rects()[0];
-        let guess = panel::panel_rects(&h.ctx.clone(), &key, page).view;
+        let guess = panel::panel_rects(&h.ctx.clone(), &key, Some(game), page).view;
         page.min += drawn.min - guess.min;
         page.max += drawn.max - guess.max;
-        let rects = panel::panel_rects(&h.ctx.clone(), &key, page);
+        let rects = panel::panel_rects(&h.ctx.clone(), &key, Some(game), page);
         assert_eq!(rects.view, drawn, "the panel's page found");
-        let state = crate::app::model_preview::next::host::state::with_tab_state::<host::sidebar::SidebarState, _>(&h.ctx.clone(), &key, |state| state.clone());
-        let [left, right] = state.sides(host::sidebar::REGISTRY, Some(game));
-        let (pane, index) = match right.iter().position(|t| t.id == tab) {
-            Some(i) => (rects.sidebar.side, i),
-            None => (rects.sidebar.left.expect("a left pane").0, left.iter().position(|t| t.id == tab).expect("the tab is in a pane")),
-        };
-        let at = crate::app::ui_kit::dock::tab_rail_tab_rect(pane, index).center();
+        let at = [host::sidebar::Side::Left, host::sidebar::Side::Right]
+            .into_iter()
+            .filter_map(|side| rects.sidebar.column(side))
+            .flat_map(|column| &column.panes)
+            .find_map(|pane| Some(pane.tab_rect(pane.tabs.iter().position(|held| held.id == tab)?).center()))
+            .expect("the tab is in a pane");
         h.press_at(at, egui::PointerButton::Secondary);
         h.idle(6);
     }

@@ -11,6 +11,7 @@ pub(in crate::app) mod autoscroll;
 pub(in crate::app) use focus::{install_focus_outlines, surrender_keyboard_focus, workspace_has_focus};
 pub(in crate::app) mod scroll;
 pub(in crate::app) mod dock;
+pub(in crate::app) mod pane_grid;
 
 pub(in crate::app) mod style;
 #[cfg(test)]

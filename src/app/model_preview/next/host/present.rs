@@ -237,7 +237,7 @@ mod card_on_screen {
 
         /// The level view's rect on screen (points are pixels here).
         fn view(&self) -> egui::Rect {
-            view_rect(&self.ctx, KEY, panel_rects(&self.ctx, KEY, Self::page()).view)
+            view_rect(&self.ctx, KEY, panel_rects(&self.ctx, KEY, None, Self::page()).view)
         }
 
         /// The view's edge band on screen, and the same pixels of the view's

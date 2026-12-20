@@ -10,19 +10,16 @@
 //!   card order. A card the tab's game lacks ([`CardDef::games`]) is absent,
 //!   not greyed. Cards that go together share a tab ([`TAB_GROUPS`]),
 //!   stacked in it.
-//! - **Two panes.** Each tab sits in the left pane or the right sidebar;
-//!   a pane of several tabs has a tab strip, a pane of one shows it bare.
-//!   A tab drags (by its strip button, or a bare pane's header) to another
-//!   place in its strip, onto the other pane, or to an edge of the view with
-//!   no pane, which makes one; a pane left with no tabs goes
-//!   ([`SidebarState::move_tab`], [`drop_target`]).
+//! - **The panes** are the shared grid's (`ui_kit::pane_grid`): a column at
+//!   either side of the view, each of up to three stacked panes of tabs,
+//!   between which the tabs drag.
 //! - **What a card draws from** is a [`CardCx`]: the tab's key, game,
 //!   document, loaded level, level view, field-edit context, and per-tab
 //!   state of the card's own type ([`CardCx::tab_state`]).
 //! - **The layout is the tab's** ([`SidebarState`], in egui memory by the
-//!   tab's key): which tab shows, which cards the View menu hides, the tabs'
-//!   order, the panes' widths, and whether the sidebar is folded to its tab
-//!   strip.
+//!   tab's key): which cards the View menu hides, where the tabs are, which
+//!   of them show, the panes' sizes, and which columns are folded to their
+//!   tab strips.
 //! - **Narrow screens.** Below [`AUTO_RAIL_BELOW`] points of page the
 //!   sidebar folds to its tab strip by default (the strip's top button
 //!   overrides it, per tab); picking a tab unfolds it. Nothing needs a wheel
@@ -73,11 +70,10 @@ pub use self::log::LogLevel;
 use crate::app::editor::FieldEditContext;
 use crate::app::editor::fields::{BoxPart, draw_foundation_box_opened, draw_foundation_card};
 use blam_render::main::main_game::LoadedLevel;
-use crate::app::ui_kit::button_icons::{ButtonIcon, close_menu, icon_menu_button, menu_config};
-use crate::app::ui_kit::dock::{
-    RailIcon, RailTab, SidebarLimits, SidebarSplit, TAB_RAIL_WIDTH, draw_sidebar_resize_handle, draw_tab_rail,
-    split_left_sidebar, split_tabbed_sidebar, tab_rail_tab_rect,
-};
+use crate::app::ui_kit::button_icons::{ButtonIcon, close_menu, icon_menu_button};
+use crate::app::ui_kit::dock::{RailIcon, SidebarLimits};
+use crate::app::ui_kit::pane_grid::{ColumnSpec, GridSpec, GridState, GridTab};
+pub(in crate::app) use crate::app::ui_kit::pane_grid::{GridLayout, Side};
 use crate::app::ui_kit::CheckboxUi as _;
 use crate::app::ui_kit::style::subtle_dark;
 
@@ -121,17 +117,6 @@ pub const TAB_GROUPS: &[TabGroup] = &[
     TabGroup { id: "ai", title: "AI", icon: ButtonIcon::NavigationPane, cards: &[ov::CARD_AI, ov::CARD_AI_OBJECTIVES] },
 ];
 
-/// Which of the page's two panes a tab is in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Left = 0,
-    Right = 1,
-}
-
-/// How far into the view, from an edge with no pane, a dragged tab is
-/// dropped to make a pane there.
-pub const NEW_PANE_ZONE: f32 = 96.0;
-
 /// One of the sidebar's tabs, for a tab's cards: its group's, or a lone
 /// card's own.
 pub struct SidebarTab<'r> {
@@ -144,9 +129,14 @@ pub struct SidebarTab<'r> {
 /// Below this page width the sidebar folds to its tabs unless the tab says
 /// otherwise: a 13-inch laptop's pane beside the browser.
 pub const AUTO_RAIL_BELOW: f32 = 900.0;
-/// The room between the sidebar's border and its cards, as the Model Setup
-/// sidebar's.
-const PANEL_PADDING: i8 = 8;
+/// The room right of stacked cards, for their scroll bar.
+const CARD_GUTTER: i8 = 8;
+/// The two columns: the left folds only by its own button, the right by the
+/// page's width too.
+const GRID: GridSpec = [
+    ColumnSpec { limits: LEFT_LIMITS, fold_below: 0.0, keeps_strip: false },
+    ColumnSpec { limits: LIMITS, fold_below: AUTO_RAIL_BELOW, keeps_strip: true },
+];
 
 /// A card's stable key: the layout keeps cards by it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -327,15 +317,19 @@ impl CardCx<'_, '_> {
     }
 }
 
-/// A card [`reveal`] asked for, until the sidebar draws next.
+/// A card [`reveal`] asked for, until the sidebar draws it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PendingReveal(Option<CardId>);
+struct PendingReveal {
+    card: Option<CardId>,
+    /// Asked for in an earlier pass, which had no room laid out for it.
+    again: bool,
+}
 
 /// Show and scroll to `card` in `tab_key`'s sidebar next pass (picking its
 /// tab, and unfolding the sidebar): for keyboard bindings and menu items
 /// outside a card.
 pub fn reveal(ctx: &egui::Context, tab_key: &str, card: CardId) {
-    with_tab_state::<PendingReveal, _>(ctx, tab_key, |pending| pending.0 = Some(card));
+    with_tab_state::<PendingReveal, _>(ctx, tab_key, |pending| *pending = PendingReveal { card: Some(card), again: false });
     ctx.request_repaint();
 }
 
@@ -344,38 +338,18 @@ pub fn reveal(ctx: &egui::Context, tab_key: &str, card: CardId) {
 pub struct SidebarState {
     /// Cards the View menu hides.
     pub hidden: HashSet<CardId>,
-    pub width: f32,
-    /// The left pane's width.
-    pub left_width: f32,
-    /// Folded to its tab strip: `None` by the page's width
-    /// ([`AUTO_RAIL_BELOW`]).
-    pub rail: Option<bool>,
-    /// The tab shown ([`SidebarTab::id`]): `None` for the first.
-    pub tab: Option<&'static str>,
-    /// The tab the left pane shows, while it has several.
-    pub left_tab: Option<&'static str>,
-    /// The left pane folded to its tab strip, while it has several tabs.
-    pub left_folded: bool,
-    /// Where the user dragged the tabs: each side's in order. A tab not
-    /// named takes its own side ([`Side::Left`] for the Hierarchy), after
-    /// the named ones.
-    pub placement: Vec<(&'static str, Side)>,
     /// Cards folded in a tab of several.
     pub collapsed: HashSet<CardId>,
+    /// Where the tabs are, and the panes' sizes.
+    pub(in crate::app) grid: GridState,
 }
 
 impl Default for SidebarState {
     fn default() -> Self {
         SidebarState {
             hidden: HashSet::new(),
-            width: DEFAULT_WIDTH,
-            left_width: LEFT_DEFAULT_WIDTH,
-            rail: None,
-            tab: None,
-            left_tab: None,
-            left_folded: false,
-            placement: Vec::new(),
             collapsed: HashSet::new(),
+            grid: GridState::new([LEFT_DEFAULT_WIDTH, DEFAULT_WIDTH]),
         }
     }
 }
@@ -391,114 +365,52 @@ impl SidebarState {
 
     /// Whether the sidebar is folded to its tabs on a page `page_width` wide.
     pub fn rail_on(&self, page_width: f32) -> bool {
-        self.rail.unwrap_or(page_width < AUTO_RAIL_BELOW)
-    }
-
-    /// The side `tab` is on.
-    pub fn side_of(&self, tab: &str) -> Side {
-        match self.placement.iter().find(|(id, _)| *id == tab) {
-            Some((_, side)) => *side,
-            None if tab == LEFT_CARD.0 => Side::Left,
-            None => Side::Right,
-        }
-    }
-
-    /// The cards `game` has, in the registry's order, hidden ones included.
-    pub fn arranged<'r>(&self, registry: &'r [CardDef], game: Option<GameId>) -> Vec<&'r CardDef> {
-        registry.iter().filter(|card| card.games.admits(game)).collect()
-    }
-
-    /// The cards the sidebar shows for `game`, in the tab's order.
-    pub fn shown<'r>(&self, registry: &'r [CardDef], game: Option<GameId>) -> Vec<&'r CardDef> {
-        let mut cards = self.arranged(registry, game);
-        cards.retain(|card| !self.is_hidden(card.id));
-        cards
-    }
-
-    /// The right sidebar's tabs.
-    #[cfg(test)]
-    pub fn tabs<'r>(&self, registry: &'r [CardDef], game: Option<GameId>) -> Vec<SidebarTab<'r>> {
-        let [_, right] = self.sides(registry, game);
-        right
-    }
-
-    /// Each side's tabs, `[left, right]`, in the order the user dragged
-    /// them to, the rest in the cards' order.
-    pub fn sides<'r>(&self, registry: &'r [CardDef], game: Option<GameId>) -> [Vec<SidebarTab<'r>>; 2] {
-        let mut sides: [Vec<SidebarTab<'r>>; 2] = [Vec::new(), Vec::new()];
-        for tab in self.all_tabs(registry, game) {
-            sides[self.side_of(tab.id) as usize].push(tab);
-        }
-        for side in &mut sides {
-            side.sort_by_key(|tab| self.placement.iter().position(|(id, _)| *id == tab.id).unwrap_or(usize::MAX));
-        }
-        sides
-    }
-
-    /// Every tab, each group's cards together where its first card is.
-    fn all_tabs<'r>(&self, registry: &'r [CardDef], game: Option<GameId>) -> Vec<SidebarTab<'r>> {
-        tabs_of(self.shown(registry, game))
+        self.grid.folded(&GRID, Side::Right, page_width)
     }
 
     /// Every tab with every card `game` has, hidden ones included, in the
-    /// panes' order (the left pane's, then the right's): what the Windows
+    /// panes' order (the left column's, then the right's): what the Windows
     /// menu and a tab's right-click menu list.
     pub fn every_tab<'r>(&self, registry: &'r [CardDef], game: Option<GameId>) -> Vec<SidebarTab<'r>> {
-        let mut tabs = tabs_of(self.arranged(registry, game));
-        tabs.sort_by_key(|tab| (self.side_of(tab.id) as usize, self.placement.iter().position(|(id, _)| *id == tab.id).unwrap_or(usize::MAX)));
+        let mut tabs = tabs_of(registry, game);
+        tabs.sort_by_key(|tab| {
+            let (side, pane, index) = self.grid.place(tab.id).unwrap_or((home(tab), 0, usize::MAX));
+            (side as usize, pane, index)
+        });
         tabs
     }
 
-    /// The tab shown among the right sidebar's `tabs`: the one picked, or
-    /// the first.
-    pub fn current<'t, 'r>(&self, tabs: &'t [SidebarTab<'r>]) -> Option<&'t SidebarTab<'r>> {
-        self.current_on(Side::Right, tabs)
-    }
-
-    /// The tab shown among `side`'s `tabs`.
-    pub fn current_on<'t, 'r>(&self, side: Side, tabs: &'t [SidebarTab<'r>]) -> Option<&'t SidebarTab<'r>> {
-        let picked = match side {
-            Side::Left => self.left_tab,
-            Side::Right => self.tab,
-        };
-        tabs.iter().find(|tab| Some(tab.id) == picked).or_else(|| tabs.first())
-    }
-
-    /// Moves `tab` to `side`, before the tab now `index`th there (its
-    /// end past the last), and shows it there.
-    pub fn move_tab(&mut self, registry: &[CardDef], game: Option<GameId>, tab: &'static str, side: Side, mut index: usize) {
-        let [left, right] = self.sides(registry, game);
-        let mut lists: [Vec<&'static str>; 2] = [left.iter().map(|tab| tab.id).collect(), right.iter().map(|tab| tab.id).collect()];
-        for (at, list) in lists.iter_mut().enumerate() {
-            if let Some(i) = list.iter().position(|id| *id == tab) {
-                list.remove(i);
-                if at == side as usize && i < index {
-                    index -= 1;
-                }
-            }
-        }
-        let list = &mut lists[side as usize];
-        list.insert(index.min(list.len()), tab);
-        let mut placement: Vec<(&'static str, Side)> = lists[0]
+    /// `game`'s tabs as the panes hold them: one whose cards are all hidden
+    /// isn't shown.
+    fn grid_tabs(&self, registry: &[CardDef], game: Option<GameId>) -> Vec<GridTab> {
+        tabs_of(registry, game)
             .iter()
-            .map(|id| (*id, Side::Left))
-            .chain(lists[1].iter().map(|id| (*id, Side::Right)))
-            .collect();
-        // Tabs this game doesn't have keep where they were put.
-        for kept in &self.placement {
-            if !placement.iter().any(|(id, _)| *id == kept.0) {
-                placement.push(*kept);
-            }
-        }
-        self.placement = placement;
-        match side {
-            Side::Left => {
-                self.left_tab = Some(tab);
-                self.left_folded = false;
-            }
-            Side::Right => self.tab = Some(tab),
-        }
+            .map(|tab| {
+                let shown = tab.cards.iter().filter(|card| !self.is_hidden(card.id)).count();
+                GridTab { id: tab.id, title: tab.title, icon: RailIcon::Button(tab.icon), home: home(tab), shown: shown > 0, headed: shown == 1 }
+            })
+            .collect()
     }
+
+    /// Picks `tab` in its pane, its column unfolded on a page `page_width`
+    /// wide.
+    pub fn show_tab(&mut self, registry: &[CardDef], game: Option<GameId>, tab: &'static str, page_width: f32) {
+        let tabs = self.grid_tabs(registry, game);
+        self.grid.show(&tabs, tab, &GRID, page_width);
+    }
+
+    /// Moves `tab` to where it was dropped.
+    #[cfg(test)]
+    pub(in crate::app) fn move_tab(&mut self, registry: &[CardDef], game: Option<GameId>, tab: &'static str, to: crate::app::ui_kit::pane_grid::TabDrop) {
+        let tabs = self.grid_tabs(registry, game);
+        self.grid.move_tab(&tabs, tab, to);
+    }
+}
+
+/// The column `tab` starts in: the left for the Hierarchy, as layers sit
+/// beside a canvas.
+fn home(tab: &SidebarTab<'_>) -> Side {
+    if tab.id == LEFT_CARD.0 { Side::Left } else { Side::Right }
 }
 
 fn set_hidden(hidden: &mut HashSet<CardId>, card: CardId, hide: bool) {
@@ -509,11 +421,11 @@ fn set_hidden(hidden: &mut HashSet<CardId>, card: CardId, hide: bool) {
     }
 }
 
-/// `cards` as tabs: each group's together where its first card is, the
-/// rest a tab each.
-fn tabs_of(cards: Vec<&CardDef>) -> Vec<SidebarTab<'_>> {
+/// The cards `game` has as tabs, in the registry's order: each group's
+/// together where its first card is, the rest a tab each.
+fn tabs_of(registry: &[CardDef], game: Option<GameId>) -> Vec<SidebarTab<'_>> {
     let mut tabs: Vec<SidebarTab<'_>> = Vec::new();
-    for card in cards {
+    for card in registry.iter().filter(|card| card.games.admits(game)) {
         let group = TAB_GROUPS.iter().find(|group| group.cards.contains(&card.id));
         let (id, title, icon) = group.map_or((card.id.0, card.title, card.icon), |group| (group.id, group.title, group.icon));
         match tabs.iter_mut().find(|tab| tab.id == id) {
@@ -551,59 +463,11 @@ pub fn menu_heading(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(subtle_dark()).small());
 }
 
-/// Where the left pane, the view's column and the sidebar go.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SidebarLayout {
-    /// The view's column: the toolbar, the level view and its status strip.
-    pub main: Rect,
-    pub handle: Rect,
-    /// The sidebar, or only its tab strip while folded.
-    pub side: Rect,
-    /// Folded to its tab strip.
-    pub rail: bool,
-    pub page_width: f32,
-    /// The left pane and its handle, while it shows.
-    pub left: Option<(Rect, Rect)>,
-    /// The left pane has a tab strip: it holds several tabs.
-    pub left_rail: bool,
-    /// The left pane is folded to its tab strip.
-    pub left_folded: bool,
-    /// The right sidebar shows: a tab is there.
-    pub right: bool,
-}
-
-/// Splits `area` (the page) for the tab's `state`.
-pub fn layout(state: &SidebarState, area: Rect) -> SidebarLayout {
-    layout_for(state, area, REGISTRY, None)
-}
-
-/// Splits `area` for `state`, its panes holding `registry`'s cards for
-/// `game`.
-pub fn layout_for(state: &SidebarState, area: Rect, registry: &[CardDef], game: Option<GameId>) -> SidebarLayout {
-    let page_width = area.width();
-    let [left_tabs, right_tabs] = state.sides(registry, game);
-    let left_rail = left_tabs.len() > 1;
-    let left_folded = left_rail && state.left_folded;
-    let (left, rest) = if left_tabs.is_empty() {
-        (None, area)
-    } else {
-        let split = if left_folded {
-            split_left_sidebar(area, TAB_RAIL_WIDTH, SidebarLimits { min: TAB_RAIL_WIDTH, max: TAB_RAIL_WIDTH, ..LEFT_LIMITS })
-        } else {
-            split_left_sidebar(area, state.left_width, LEFT_LIMITS)
-        };
-        (Some((split.sidebar, split.handle)), split.main)
-    };
-    let rail = state.rail_on(page_width);
-    let right = !right_tabs.is_empty();
-    let (main, handle, side) = if right {
-        let split = split_tabbed_sidebar(rest, state.width, LIMITS, rail);
-        (split.main, split.handle, split.sidebar)
-    } else {
-        let edge = Rect::from_min_max(egui::pos2(rest.right(), rest.top()), rest.max);
-        (rest, edge, edge)
-    };
-    SidebarLayout { main, handle, side, rail, page_width, left, left_rail, left_folded, right }
+/// Splits `area` (the page) for `state`, its panes holding `registry`'s
+/// cards for `game`.
+pub(in crate::app) fn layout(state: &mut SidebarState, area: Rect, registry: &[CardDef], game: Option<GameId>) -> GridLayout {
+    let tabs = state.grid_tabs(registry, game);
+    state.grid.layout(&GRID, area, &tabs)
 }
 
 /// What the sidebar drew: each card's rect, for the tests and the reveal.
@@ -618,300 +482,79 @@ enum CardAction {
     Hide,
 }
 
-/// The left pane and the right sidebar, each a tab per group of
-/// `registry`'s cards (a pane of one tab shows it with no tab strip), in
-/// `layout`, for `cx`'s tab. A tab drags to another place in its strip, to
-/// the other pane, or to an edge of the view with no pane to make one
-/// there. The tab's layout changes are kept.
-pub fn draw_sidebar(ui: &mut Ui, layout: &SidebarLayout, registry: &[CardDef], cx: &mut CardCx<'_, '_>) -> SidebarOutput {
+/// The panes of `registry`'s cards (`ui_kit::pane_grid`), a tab per group
+/// of them, in `layout`, for `cx`'s tab, whose layout changes are kept.
+pub(in crate::app) fn draw_sidebar(ui: &mut Ui, layout: &GridLayout, registry: &[CardDef], cx: &mut CardCx<'_, '_>) -> SidebarOutput {
     let ctx = cx.ctx.clone();
-    let mut state = with_tab_state::<SidebarState, _>(&ctx, cx.tab_key, |state| state.clone());
+    let (tab_key, game) = (cx.tab_key, cx.game);
+    let mut state = with_tab_state::<SidebarState, _>(&ctx, tab_key, |state| state.clone());
     let before = state.clone();
-    let revealed = with_tab_state::<PendingReveal, _>(&ctx, cx.tab_key, |pending| pending.0.take());
-    if let Some(card) = revealed {
+    let pending = with_tab_state::<PendingReveal, _>(&ctx, tab_key, std::mem::take);
+    let every_tab = state.every_tab(registry, game);
+    let revealed = pending.card.filter(|card| every_tab.iter().any(|tab| tab.cards.iter().any(|held| held.id == *card)));
+    if let Some(card) = revealed
+        && let Some(tab) = every_tab.iter().find(|tab| tab.cards.iter().any(|held| held.id == card))
+    {
         state.set_hidden(card, false);
         state.collapsed.remove(&card);
-        let sides = state.sides(registry, cx.game);
-        let found = [Side::Left, Side::Right].into_iter().find_map(|side| {
-            sides[side as usize].iter().find(|tab| tab.cards.iter().any(|shown| shown.id == card)).map(|tab| (side, tab.id))
-        });
-        match found {
-            Some((Side::Left, id)) => {
-                state.left_tab = Some(id);
-                state.left_folded = false;
-            }
-            Some((Side::Right, id)) => {
-                state.tab = Some(id);
-                if layout.rail {
-                    state.rail = Some(false);
-                }
-            }
-            None => {}
-        }
+        state.show_tab(registry, game, tab.id, layout.page_width);
     }
-    let [left_tabs, right_tabs] = state.sides(registry, cx.game);
-    let every_tab = state.every_tab(registry, cx.game);
+    let grid_tabs = state.grid_tabs(registry, game);
     let mut out = SidebarOutput::default();
     let mut action = None;
-    // Where each tab's drag starts: a tab in a strip, or the header of a
-    // pane's only tab.
-    let mut handles: Vec<(&'static str, Rect)> = Vec::new();
-
-    // The left pane.
-    if let Some((pane, handle)) = layout.left {
-        if !layout.left_folded {
-            let split = SidebarSplit { main: layout.main, handle, sidebar: pane };
-            draw_sidebar_resize_handle(ui, &split, layout.page_width, &mut state.left_width, LEFT_LIMITS, "scenario_left_resize");
-        }
-        if layout.left_rail {
-            let mut current = state.current_on(Side::Left, &left_tabs).map_or("", |tab| tab.id);
-            let mut folded = layout.left_folded;
-            let content = draw_tab_rail(ui, pane, &format!("scenario_left_rail_{}", cx.tab_key), &rail_tabs(&left_tabs), &mut current, &mut folded);
-            state.left_folded = folded;
-            if left_tabs.iter().any(|tab| tab.id == current) {
-                state.left_tab = Some(current);
-            }
-            handles.extend(left_tabs.iter().enumerate().map(|(i, tab)| (tab.id, tab_rail_tab_rect(pane, i))));
-            if let Some(content) = content {
-                let tab = left_tabs.iter().find(|tab| tab.id == current);
-                draw_tab_content(ui, padded(content), ("scenario_left_pane", cx.tab_key), tab, &mut state.collapsed, revealed, cx, &mut out, &mut action);
-            }
-        } else if let Some(tab) = left_tabs.first() {
-            // One tab: it fills the pane, its header the drag's handle.
-            let drawn = draw_tab_content(ui, pane, ("scenario_left_pane", cx.tab_key), Some(tab), &mut state.collapsed, revealed, cx, &mut out, &mut action);
-            if let Some(card) = drawn {
-                handles.push((tab.id, header_handle(card)));
-            }
-        }
-    }
-
-    // The right sidebar.
-    if layout.right {
-        let mut current = state.current(&right_tabs).map_or("", |tab| tab.id);
-        let mut folded = layout.rail;
-        if !folded {
-            let split = SidebarSplit { main: layout.main, handle: layout.handle, sidebar: layout.side };
-            draw_sidebar_resize_handle(ui, &split, layout.page_width, &mut state.width, LIMITS, "scenario_sidebar_resize");
-        }
-        let content = draw_tab_rail(ui, layout.side, &format!("scenario_rail_{}", cx.tab_key), &rail_tabs(&right_tabs), &mut current, &mut folded);
-        if folded != layout.rail {
-            state.rail = Some(folded);
-        }
-        if right_tabs.iter().any(|tab| tab.id == current) && state.current(&right_tabs).map(|tab| tab.id) != Some(current) {
-            state.tab = Some(current);
-        }
-        handles.extend(right_tabs.iter().enumerate().map(|(i, tab)| (tab.id, tab_rail_tab_rect(layout.side, i))));
-        if let Some(content) = content {
-            let tab = right_tabs.iter().find(|tab| tab.id == current);
-            draw_tab_content(ui, padded(content), ("scenario_sidebar", cx.tab_key), tab, &mut state.collapsed, revealed, cx, &mut out, &mut action);
-        }
-    }
-
-    // Dragging a tab somewhere else, or right-clicking it for its menu.
-    let counts = [left_tabs.len(), right_tabs.len()];
-    let icons: Vec<(&'static str, ButtonIcon)> = left_tabs.iter().chain(&right_tabs).map(|tab| (tab.id, tab.icon)).collect();
-    let menu = &mut |ui: &mut Ui, id| tab_menu(ui, &every_tab, id, &mut state.hidden);
-    if let Some((tab, side, index)) = drag_tabs(ui, cx.tab_key, layout, counts, &handles, &icons, menu) {
-        state.move_tab(registry, cx.game, tab, side, index);
+    let SidebarState { hidden, collapsed, grid } = &mut state;
+    let shown: Vec<SidebarTab<'_>> = every_tab
+        .iter()
+        .map(|tab| SidebarTab { cards: tab.cards.iter().copied().filter(|card| !hidden.contains(&card.id)).collect(), ..*tab })
+        .collect();
+    grid.draw(
+        ui,
+        tab_key,
+        &GRID,
+        layout,
+        &grid_tabs,
+        &mut |ui, picked| {
+            let tab = shown.iter().find(|tab| tab.id == picked.id)?;
+            draw_tab_content(ui, tab, collapsed, revealed, cx, &mut out, &mut action)
+        },
+        &mut |ui, id| tab_menu(ui, &every_tab, id, hidden),
+    );
+    // A card just unhidden or unfolded has its place from the next pass.
+    if let Some(card) = revealed
+        && !pending.again
+        && !out.cards.iter().any(|(drawn, _)| *drawn == card)
+    {
+        with_tab_state::<PendingReveal, _>(&ctx, tab_key, |pending| *pending = PendingReveal { card: Some(card), again: true });
+        ctx.request_repaint();
     }
 
     if let Some((card, act)) = action {
         apply_action(&mut state, card, act);
     }
     if state != before {
-        with_tab_state::<SidebarState, _>(&ctx, cx.tab_key, |kept| *kept = state);
+        with_tab_state::<SidebarState, _>(&ctx, tab_key, |kept| *kept = state);
     }
     out
 }
 
-/// The tab strip's buttons for `tabs`.
-fn rail_tabs(tabs: &[SidebarTab<'_>]) -> Vec<RailTab<&'static str>> {
-    tabs.iter().map(|tab| RailTab { tab: tab.id, icon: RailIcon::Button(tab.icon), name: tab.title }).collect()
-}
-
-/// A tab's content inside a tabbed pane's border.
-fn padded(content: Rect) -> Rect {
-    let padding = f32::from(PANEL_PADDING);
-    Rect::from_min_max(content.min + egui::vec2(padding, padding), content.max - egui::vec2(padding, padding))
-}
-
-/// Where a pane's only card is dragged by: its header's title, left of
-/// the header's own controls.
-fn header_handle(card: Rect) -> Rect {
-    Rect::from_min_max(card.min, egui::pos2(card.center().x, card.top() + 36.0))
-}
-
-/// `tab` in `rect`: a lone card filling it, cards stacked, or a note when
-/// every card is hidden. The lone card's rect.
-#[allow(clippy::too_many_arguments)]
+/// `tab` filling `ui`: a lone card filling it, or cards stacked. The lone
+/// card's rect.
 fn draw_tab_content(
     ui: &mut Ui,
-    rect: Rect,
-    salt: (&str, &str),
-    tab: Option<&SidebarTab<'_>>,
+    tab: &SidebarTab<'_>,
     collapsed: &mut HashSet<CardId>,
     revealed: Option<CardId>,
     cx: &mut CardCx<'_, '_>,
     out: &mut SidebarOutput,
     action: &mut Option<(CardId, CardAction)>,
 ) -> Option<Rect> {
-    let mut drawn = None;
-    in_pane(ui, rect, salt, |ui| match tab {
-        // A tab of one card: it fills the tab.
-        Some(SidebarTab { cards, .. }) if cards.len() == 1 => {
-            let card = cards[0];
-            let rect = draw_filled_card(ui, card, revealed == Some(card.id), cx, action);
-            out.cards.push((card.id, rect));
-            drawn = Some(rect);
-        }
-        Some(tab) => draw_stacked_cards(ui, tab, collapsed, revealed, cx, out, action),
-        None => {
-            ui.label(egui::RichText::new("Every card is hidden: View > Reset layout shows them again.").color(subtle_dark()));
-        }
-    });
-    drawn
-}
-
-/// Where a tab dropped at `at` goes: a side and the place in its strip,
-/// for panes holding `counts` (`[left, right]`) tabs in `layout`.
-pub fn drop_target(layout: &SidebarLayout, counts: [usize; 2], at: egui::Pos2) -> Option<(Side, usize)> {
-    // Before the first tab whose middle is below the pointer.
-    let place = |pane: Rect, count: usize| (0..count).find(|&i| tab_rail_tab_rect(pane, i).center().y > at.y).unwrap_or(count);
-    if layout.right && layout.side.contains(at) {
-        return Some((Side::Right, place(layout.side, counts[1])));
-    }
-    if let Some((pane, _)) = layout.left
-        && pane.contains(at)
-    {
-        return Some((Side::Left, if layout.left_rail { place(pane, counts[0]) } else { counts[0] }));
-    }
-    if !layout.main.contains(at) {
+    let &[card] = tab.cards.as_slice() else {
+        draw_stacked_cards(ui, tab, collapsed, revealed, cx, out, action);
         return None;
-    }
-    if layout.left.is_none() && at.x < layout.main.left() + NEW_PANE_ZONE {
-        return Some((Side::Left, 0));
-    }
-    if !layout.right && at.x > layout.main.right() - NEW_PANE_ZONE {
-        return Some((Side::Right, 0));
-    }
-    None
-}
-
-/// The tab being dragged, by the page's tab.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct TabDrag(Option<&'static str>);
-
-/// Lets each tab's `handles` drag it: while one drags, where it would go
-/// shows, and a drop there is returned.
-fn drag_tabs(
-    ui: &mut Ui,
-    tab_key: &str,
-    layout: &SidebarLayout,
-    counts: [usize; 2],
-    handles: &[(&'static str, Rect)],
-    icons: &[(&'static str, ButtonIcon)],
-    menu: &mut dyn FnMut(&mut Ui, &'static str),
-) -> Option<(&'static str, Side, usize)> {
-    let mut dropped = None;
-    let mut dragging = with_tab_state::<TabDrag, _>(ui.ctx(), tab_key, |drag| drag.0);
-    for (tab, rect) in handles {
-        // Drag only, by the primary button: a click drops the tab where it
-        // is, which picks it. Being on top, the handle hides the tab's own
-        // button from clicks, so it opens the tab's right-click menu too.
-        let response = ui.interact(*rect, ui.scope_id().with(("scenario_tab_drag", tab_key, *tab)), egui::Sense::drag());
-        if response.drag_started_by(egui::PointerButton::Primary) {
-            dragging = Some(tab);
-        }
-        let right_clicked = response.hovered() && ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Secondary));
-        egui::Popup::menu(&response)
-            .open_memory(right_clicked.then_some(egui::SetOpenCommand::Bool(true)))
-            .at_pointer_fixed()
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .style(menu_config().style)
-            .show(|ui| menu(ui, tab));
-        if response.drag_stopped() && dragging == Some(tab) {
-            if let Some(at) = response.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos()) {
-                dropped = drop_target(layout, counts, at).map(|(side, index)| (*tab, side, index));
-            }
-            dragging = None;
-        }
-    }
-    if dragging.is_some() && !ui.input(|input| input.pointer.any_down()) {
-        dragging = None;
-    }
-    with_tab_state::<TabDrag, _>(ui.ctx(), tab_key, |drag| drag.0 = dragging);
-    let (Some(tab), Some(at)) = (dragging, ui.ctx().pointer_latest_pos()) else {
-        return dropped;
     };
-    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    // Where it would go, on top of everything.
-    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with(("scenario_tab_drop", tab_key))));
-    let accent = ui.visuals().selection.stroke.color;
-    let wash = ui.visuals().selection.bg_fill.gamma_multiply(0.35);
-    match drop_target(layout, counts, at) {
-        Some((side, index)) => {
-            let pane = match side {
-                Side::Left => layout.left.map(|(pane, _)| pane),
-                Side::Right => layout.right.then_some(layout.side),
-            };
-            match pane {
-                // An existing pane: lit, with a line where the tab goes in
-                // its strip.
-                Some(pane) => {
-                    painter.rect_stroke(pane.shrink(1.0), 5.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
-                    let strip = match side {
-                        Side::Left => layout.left_rail,
-                        Side::Right => true,
-                    };
-                    if strip {
-                        let slot = tab_rail_tab_rect(pane, index);
-                        let y = slot.top() - 2.0;
-                        painter.hline(slot.left()..=slot.right() - 2.0, y, egui::Stroke::new(2.0, accent));
-                    }
-                }
-                // A new pane at the view's edge.
-                None => {
-                    let zone = match side {
-                        Side::Left => Rect::from_min_max(layout.main.min, egui::pos2(layout.main.left() + NEW_PANE_ZONE, layout.main.bottom())),
-                        Side::Right => Rect::from_min_max(egui::pos2(layout.main.right() - NEW_PANE_ZONE, layout.main.top()), layout.main.max),
-                    };
-                    painter.rect_filled(zone, 5.0, wash);
-                    painter.rect_stroke(zone.shrink(1.0), 5.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
-                }
-            }
-        }
-        // Nowhere: dropping leaves it where it was.
-        None => {
-            // The view's edges with no pane, to show where a new one can go.
-            if layout.left.is_none() {
-                let zone = Rect::from_min_max(layout.main.min, egui::pos2(layout.main.left() + NEW_PANE_ZONE, layout.main.bottom()));
-                painter.rect_stroke(zone.shrink(1.0), 5.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
-            }
-            if !layout.right {
-                let zone = Rect::from_min_max(egui::pos2(layout.main.right() - NEW_PANE_ZONE, layout.main.top()), layout.main.max);
-                painter.rect_stroke(zone.shrink(1.0), 5.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
-            }
-        }
-    }
-    // The tab's icon, under the pointer.
-    if let Some((_, icon)) = icons.iter().find(|(id, _)| *id == tab) {
-        let ghost = Rect::from_center_size(at + egui::vec2(14.0, 14.0), egui::vec2(28.0, 28.0));
-        painter.rect_filled(ghost, 5.0, crate::app::ui_kit::style::foundation_section_bar());
-        painter.rect_stroke(ghost, 5.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
-        let glyph = Rect::from_center_size(ghost.center(), egui::Vec2::splat(16.0));
-        let child = ui.new_child(egui::UiBuilder::new().layer_id(painter.layer_id()).max_rect(glyph));
-        crate::app::ui_kit::paint_button_icon_at(&child, *icon, glyph, crate::app::ui_kit::text_dark());
-    }
-    ui.ctx().request_repaint();
-    dropped
-}
-
-/// Draws `contents` inside `rect`, which the page has laid out.
-fn in_pane(ui: &mut Ui, rect: Rect, salt: impl std::hash::Hash + std::fmt::Debug, contents: impl FnOnce(&mut Ui)) {
-    let mut child = ui.new_child(
-        egui::UiBuilder::new().id_salt(salt).max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    contents(&mut child);
+    let rect = draw_filled_card(ui, card, revealed == Some(card.id), cx, action);
+    out.cards.push((card.id, rect));
+    Some(rect)
 }
 
 fn apply_action(state: &mut SidebarState, card: CardId, action: CardAction) {
@@ -931,12 +574,11 @@ fn draw_stacked_cards(
     out: &mut SidebarOutput,
     action: &mut Option<(CardId, CardAction)>,
 ) {
-    let gutter = f32::from(PANEL_PADDING);
     crate::app::ScrollArea::vertical()
         .id_salt(("scenario_tab_scroll", cx.tab_key.to_owned(), tab.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            egui::Frame::NONE.inner_margin(egui::Margin { right: gutter as i8, ..Default::default() }).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin { right: CARD_GUTTER, ..Default::default() }).show(ui, |ui| {
                 // A card leaves 8 points above it for what came before;
                 // the first has nothing before it.
                 ui.add_space(-(8.0 - ui.spacing().item_spacing.y).max(0.0));

@@ -384,7 +384,7 @@ fn view_menu(ui: &mut Ui, page_width: f32, cx: &mut CardCx<'_, '_>) {
     let before = state.clone();
     let mut rail = state.rail_on(page_width);
     if ui.baboon_checkbox(&mut rail, "Fold the sidebar").on_hover_text("For narrow screens: only its tabs show until one is picked.").changed() {
-        state.rail = Some(rail);
+        state.grid.set_folded(sidebar::Side::Right, rail);
     }
     if ui.button("Reset layout").on_hover_text("Every card shown, and every tab back in its pane and its place.").clicked() {
         state = SidebarState::default();

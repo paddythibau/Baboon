@@ -510,6 +510,9 @@ pub fn model_variants(tags_root: &std::path::Path, definitions_root: &std::path:
     Ok(variants.iter().filter_map(|variant| variant.read_string_id("name")).filter(|name| !name.is_empty()).collect())
 }
 
+/// The gap between the object rows' labels and their controls.
+const CUSTOM_ROW_GAP: f32 = 12.0;
+
 /// The custom rows, live: object name (one element only), type and
 /// variant (to every element of `others` too). Each change is one action.
 fn draw_custom_rows_editable(
@@ -525,7 +528,15 @@ fn draw_custom_rows_editable(
     let weak = ui.visuals().weak_text_color();
     let all: Vec<String> = std::iter::once(element_path.to_owned()).chain(others.iter().cloned()).collect();
     let salt = edit.tag_key.to_owned();
-    egui::Grid::new(("scenario-properties-custom", edit.tag_key)).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+    // A grid's cell takes the whole card's width for its own, its label's
+    // included: each control is as wide as the labels leave it.
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let label_width = ["Object name", "Type", "Variant"]
+        .map(|label| ui.painter().layout_no_wrap(label.to_owned(), font.clone(), weak).size().x)
+        .into_iter()
+        .fold(0.0, f32::max);
+    let width = (ui.available_width() - label_width - CUSTOM_ROW_GAP).max(40.0);
+    egui::Grid::new(("scenario-properties-custom", edit.tag_key)).num_columns(2).spacing([CUSTOM_ROW_GAP, 4.0]).show(ui, |ui| {
         // The object name.
         if let Some(name) = element.read_int_any("name") {
             ui.label(egui::RichText::new("Object name").color(weak));
@@ -534,7 +545,7 @@ fn draw_custom_rows_editable(
             if others.is_empty() {
                 ui.vertical(|ui| {
                     let count = root.field(names_block(root)).and_then(|f| f.as_block()).map_or(0, |b| b.len());
-                    egui::ComboBox::from_id_salt(("scenario-properties-name", &salt)).selected_text(shown).width(ui.available_width()).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt(("scenario-properties-name", &salt)).selected_text(shown).width(width).truncate().show_ui(ui, |ui| {
                         if ui.selectable_label(current.is_none(), "NONE").clicked() {
                             actions.push(("Name object", set_field_ops(&all, "name", "-1")));
                         }
@@ -548,7 +559,7 @@ fn draw_custom_rows_editable(
                     let id = egui::Id::unique(("scenario-properties-new-name", &salt));
                     let mut text = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
                     ui.horizontal(|ui| {
-                        let field = ui.add(egui::TextEdit::singleline(&mut text).hint_text("New name").desired_width(ui.available_width() - 56.0));
+                        let field = ui.add(egui::TextEdit::singleline(&mut text).hint_text("New name").desired_width(width - 56.0));
                         let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                         if ui.add_enabled(!text.trim().is_empty(), egui::Button::new("Name")).clicked() || (enter && !text.trim().is_empty()) {
                             match new_object_name_ops(root, element_path, &text) {
@@ -581,7 +592,7 @@ fn draw_custom_rows_editable(
             let path = |i: usize| entries.get(i).and_then(|entry| entry.tag.as_ref()).map_or("NONE".to_owned(), |(_, path)| path.clone());
             let _ = egui::ComboBox::from_id_salt(("scenario-properties-type", &salt))
                 .selected_text(current.map_or("NONE".to_owned(), path))
-                .width(ui.available_width())
+                .width(width).truncate()
                 .show_ui(ui, |ui| {
                     for i in 0..entries.len() {
                         if ui.selectable_label(current == Some(i), format!("{i}. {}", path(i))).clicked() && current != Some(i) {
@@ -609,7 +620,7 @@ fn draw_custom_rows_editable(
             match (&object, edit.tags_root, edit.definitions_root, edit.game) {
                 (Some((group, path)), Some(tags_root), Some(definitions_root), Some(game)) if same_type => {
                     let key = format!("{group:08x}:{path}");
-                    let response = egui::ComboBox::from_id_salt(("scenario-properties-variant", &salt)).selected_text(shown).width(ui.available_width()).show_ui(ui, |ui| {
+                    let response = egui::ComboBox::from_id_salt(("scenario-properties-variant", &salt)).selected_text(shown).width(width).truncate().show_ui(ui, |ui| {
                         let ctx = ui.ctx().clone();
                         let cached = with_tab_state::<VariantCache, _>(&ctx, &salt, |cache| cache.0.get(&key).cloned());
                         let list = cached.unwrap_or_else(|| {
