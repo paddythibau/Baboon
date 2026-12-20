@@ -240,11 +240,11 @@ pub(in crate::app) fn draw_tab_rail<T: Copy + PartialEq>(
     current: &mut T,
     folded: &mut bool,
 ) -> Option<Rect> {
-    draw_pane_rail(ui, sidebar, id_salt, tabs, current, folded, true)
+    draw_pane_rail(ui, sidebar, id_salt, tabs, current, folded, Some(super::ButtonIcon::NavigationPaneRight))
 }
 
 /// [`draw_tab_rail`] for one pane of a column that may stack several: only
-/// one of them has the `fold_button`, which folds them all.
+/// one of them has the button that folds them all, showing `fold_icon`.
 pub(in crate::app) fn draw_pane_rail<T: Copy + PartialEq>(
     ui: &mut Ui,
     sidebar: Rect,
@@ -252,7 +252,7 @@ pub(in crate::app) fn draw_pane_rail<T: Copy + PartialEq>(
     tabs: &[RailTab<T>],
     current: &mut T,
     folded: &mut bool,
-    fold_button: bool,
+    fold_icon: Option<super::ButtonIcon>,
 ) -> Option<Rect> {
     let radius = crate::app::editor::fields::FOUNDATION_CONTAINER_RADIUS;
     let edge = egui::Stroke::new(1.0, foundation_group_edge());
@@ -269,10 +269,9 @@ pub(in crate::app) fn draw_pane_rail<T: Copy + PartialEq>(
         Rect::from_min_max(egui::pos2(rail.left() + TAB_RAIL_INSET, y), egui::pos2(rail.right() + 0.5, y + TAB_RAIL_TAB))
     };
     let mut y = rail.top() + TAB_RAIL_INSET;
-    if fold_button {
+    if let Some(icon) = fold_icon {
         let tip = if *folded { "Show the sidebar" } else { "Hide the sidebar" };
-        let fold = RailIcon::Button(super::ButtonIcon::NavigationPaneRight);
-        if rail_button(ui, at(y), (id_salt, "fold"), fold, tip, false).clicked() {
+        if rail_button(ui, at(y), (id_salt, "fold"), RailIcon::Button(icon), tip, false).clicked() {
             *folded = !*folded;
         }
         ui.painter().hline(rail.left() + 6.0..=rail.right() - 6.0, y + TAB_RAIL_TAB + TAB_RAIL_INSET, edge);

@@ -84,10 +84,10 @@ pub const LIMITS: SidebarLimits = SidebarLimits { min: 260.0, max: 640.0, min_ma
 /// The left pane's card: Hierarchy, as layers sit beside a canvas.
 pub const LEFT_CARD: CardId = CardId::HIERARCHY;
 /// The left pane's width when the tab first shows.
-pub const LEFT_DEFAULT_WIDTH: f32 = 280.0;
+pub const LEFT_DEFAULT_WIDTH: f32 = 314.0;
 /// How wide the left pane is dragged, and what it leaves the view and the
 /// sidebar.
-pub const LEFT_LIMITS: SidebarLimits = SidebarLimits { min: 200.0, max: 480.0, min_main: 640.0, gap: 8.0 };
+pub const LEFT_LIMITS: SidebarLimits = SidebarLimits { min: 234.0, max: 514.0, min_main: 640.0, gap: 8.0 };
 /// A tab of the sidebar: cards that go together, stacked in it. A card in
 /// no group has a tab of its own.
 pub struct TabGroup {
@@ -134,8 +134,8 @@ const CARD_GUTTER: i8 = 8;
 /// The two columns: the left folds only by its own button, the right by the
 /// page's width too.
 const GRID: GridSpec = [
-    ColumnSpec { limits: LEFT_LIMITS, fold_below: 0.0, keeps_strip: false },
-    ColumnSpec { limits: LIMITS, fold_below: AUTO_RAIL_BELOW, keeps_strip: true },
+    ColumnSpec { limits: LEFT_LIMITS, fold_below: 0.0 },
+    ColumnSpec { limits: LIMITS, fold_below: AUTO_RAIL_BELOW },
 ];
 
 /// A card's stable key: the layout keeps cards by it.
@@ -386,8 +386,8 @@ impl SidebarState {
         tabs_of(registry, game)
             .iter()
             .map(|tab| {
-                let shown = tab.cards.iter().filter(|card| !self.is_hidden(card.id)).count();
-                GridTab { id: tab.id, title: tab.title, icon: RailIcon::Button(tab.icon), home: home(tab), shown: shown > 0, headed: shown == 1 }
+                let shown = tab.cards.iter().any(|card| !self.is_hidden(card.id));
+                GridTab { id: tab.id, title: tab.title, icon: RailIcon::Button(tab.icon), home: home(tab), shown }
             })
             .collect()
     }
@@ -514,8 +514,9 @@ pub(in crate::app) fn draw_sidebar(ui: &mut Ui, layout: &GridLayout, registry: &
         layout,
         &grid_tabs,
         &mut |ui, picked| {
-            let tab = shown.iter().find(|tab| tab.id == picked.id)?;
-            draw_tab_content(ui, tab, collapsed, revealed, cx, &mut out, &mut action)
+            if let Some(tab) = shown.iter().find(|tab| tab.id == picked.id) {
+                draw_tab_content(ui, tab, collapsed, revealed, cx, &mut out, &mut action);
+            }
         },
         &mut |ui, id| tab_menu(ui, &every_tab, id, hidden),
     );
@@ -537,8 +538,7 @@ pub(in crate::app) fn draw_sidebar(ui: &mut Ui, layout: &GridLayout, registry: &
     out
 }
 
-/// `tab` filling `ui`: a lone card filling it, or cards stacked. The lone
-/// card's rect.
+/// `tab` filling `ui`: a lone card filling it, or cards stacked.
 fn draw_tab_content(
     ui: &mut Ui,
     tab: &SidebarTab<'_>,
@@ -547,14 +547,13 @@ fn draw_tab_content(
     cx: &mut CardCx<'_, '_>,
     out: &mut SidebarOutput,
     action: &mut Option<(CardId, CardAction)>,
-) -> Option<Rect> {
+) {
     let &[card] = tab.cards.as_slice() else {
         draw_stacked_cards(ui, tab, collapsed, revealed, cx, out, action);
-        return None;
+        return;
     };
     let rect = draw_filled_card(ui, card, revealed == Some(card.id), cx, action);
     out.cards.push((card.id, rect));
-    Some(rect)
 }
 
 fn apply_action(state: &mut SidebarState, card: CardId, action: CardAction) {

@@ -438,20 +438,12 @@ fn every_tab_keeps_its_hidden_cards_in_the_panes_order() {
 }
 
 #[test]
-fn a_column_with_no_tabs_goes_and_a_pane_of_several_gets_a_strip() {
+fn a_column_with_no_tabs_goes() {
     let registry = &[LEFT, ALPHA, BETA];
     let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDE, 600.0));
     let mut state = SidebarState::default();
-    let start = layout(&mut state, area, registry, H3);
-    assert!(!left(&start).panes[0].strip && right(&start).panes[0].strip, "the Hierarchy alone on the left: no strip");
-    state.move_tab(registry, H3, "alpha", into(Side::Left, 1));
-    let both = layout(&mut state, area, registry, H3);
-    assert!(left(&both).panes[0].strip, "two tabs on the left: a strip");
-    assert!(right(&both).panes[0].strip, "the right column keeps its own for one tab, to fold by");
     // Every tab on the right: no left column.
-    for tab in ["alpha", "hierarchy"] {
-        state.move_tab(registry, H3, tab, into(Side::Right, 9));
-    }
+    state.move_tab(registry, H3, "hierarchy", into(Side::Right, 9));
     let right_only = layout(&mut state, area, registry, H3);
     assert!(right_only.column(Side::Left).is_none() && right_only.main.left() == area.left());
     // Control: every tab on the left, and the view reaches the right edge.
@@ -495,7 +487,6 @@ fn dragging_a_tab_onto_the_left_pane_moves_it_there() {
     h.drag("a", H3, registry, WIDE, right(&layout).panes[0].tab_rect(1).center(), left(&layout).rect.center());
     assert_eq!(h.state("a").grid.ids(), [[["hierarchy", "beta"].as_slice()], [["alpha"].as_slice()]]);
     let (output, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
-    assert!(left(&layout).panes[0].strip, "the left pane has a strip now");
     assert!(painted(&output, "beta body"), "shown in the left pane");
     // Control: a click on a tab still only picks it.
     h.click("a", H3, registry, WIDE, left(&layout).panes[0].tab_rect(0).center());
@@ -505,8 +496,8 @@ fn dragging_a_tab_onto_the_left_pane_moves_it_there() {
 }
 
 /// A tab dropped low on the right column goes under it, both showing at
-/// once; its card's header drags it back, and the gap between the two
-/// drags their heights.
+/// once; its icon drags it back, and the gap between the two drags their
+/// heights.
 #[test]
 fn dragging_a_tab_to_the_bottom_of_a_column_stacks_it() {
     let mut h = Harness::new();
@@ -527,8 +518,31 @@ fn dragging_a_tab_to_the_bottom_of_a_column_stacks_it() {
     let taller = right(&layout).panes[0].rect;
     assert!((taller.height() - upper.height() - 60.0).abs() < 8.0, "{} from {}", taller.height(), upper.height());
     assert_eq!(right(&layout).panes[1].rect.bottom(), column.bottom());
-    // Back by its header, onto the first pane.
-    let header = right(&layout).panes[1].rect.min + egui::vec2(40.0, 14.0);
-    h.drag("a", H3, registry, WIDE, header, taller.center());
+    // Back by its icon, onto the first pane.
+    h.drag("a", H3, registry, WIDE, right(&layout).panes[1].tab_rect(0).center(), taller.center());
     assert_eq!(h.state("a").grid.ids()[1], [["alpha", "beta"]]);
+}
+
+/// Every stacked pane of a side goes with its one collapse button, and
+/// comes back, whichever side and however few tabs the panes have.
+#[test]
+fn the_fold_button_collapses_every_pane_stacked_on_its_side() {
+    let mut h = Harness::new();
+    let registry = &[LEFT, ALPHA, BETA];
+    let under_the_hierarchy = TabDrop::Split { side: Side::Left, pane: 0, below: true };
+    with_tab_state::<SidebarState, _>(&h.ctx, "a", |state| state.move_tab(registry, H3, "alpha", under_the_hierarchy));
+    let output = h.settle("a", H3, registry, WIDE);
+    assert!(painted(&output, "left body") && painted(&output, "alpha body"), "two panes of one tab on the left");
+    let (_, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
+    let button = left(&layout).rect.min + egui::vec2(TAB_RAIL_WIDTH * 0.5, 20.0);
+    h.click("a", H3, registry, WIDE, button);
+    let output = h.settle("a", H3, registry, WIDE);
+    assert!(!painted(&output, "left body") && !painted(&output, "alpha body"), "both collapsed");
+    assert!(painted(&output, "beta body"), "the other side stays");
+    let (_, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
+    assert_eq!(left(&layout).rect.width(), TAB_RAIL_WIDTH);
+    // A tab in the lower strip opens the whole side again.
+    h.click("a", H3, registry, WIDE, left(&layout).panes[1].tab_rect(0).center());
+    let output = h.settle("a", H3, registry, WIDE);
+    assert!(painted(&output, "left body") && painted(&output, "alpha body"), "both back");
 }
