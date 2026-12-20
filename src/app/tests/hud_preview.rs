@@ -250,6 +250,33 @@ fn clicking_the_sidebars_strip_changes_folds_and_opens_it() {
     assert!(shows(&page, "Values"), "{:?}", page.h.painted);
 }
 
+/// Game State dragged under Values gets a pane of its own there, so both
+/// show at once; Reset layout puts it back with the others.
+#[test]
+fn a_hud_tab_stacks_under_another_and_resets() {
+    let mut page = Page::open(&REACH);
+    let shows = |page: &Page, card: &str| page.h.painted.iter().any(|text| text.trim() == card);
+    page.h.click_rail("Values");
+    let rail = |page: &Page, tip: &str| {
+        let id = crate::app::ui_kit::dock::rail_button_id(tip);
+        page.h.ctx.data(|data| data.get_temp::<egui::Rect>(id)).unwrap_or_else(|| panic!("no {tip:?}")).center()
+    };
+    let from = rail(&page, "Game State");
+    // Near the bottom of the right side's pane.
+    let to = egui::pos2(from.x + 120.0, page.h.screen.y - 90.0);
+    page.h.drag(from, to - from);
+    assert!(shows(&page, "Values") && shows(&page, "Game State"), "both show: {:?}", page.h.painted);
+    let at = rail(&page, "Game State");
+    page.h.frame(vec![pointer_at(at)]);
+    for pressed in [true, false] {
+        page.h.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+    page.h.idle(4);
+    page.h.click("Reset layout", 0);
+    page.h.idle(4);
+    assert!(!(shows(&page, "Values") && shows(&page, "Game State")), "one pane again: {:?}", page.h.painted);
+}
+
 /// The Materials card on "None" counts only its own documents: a HUD tag
 /// the Details card holds for the same page is neither let go of nor asked
 /// to be, every frame.

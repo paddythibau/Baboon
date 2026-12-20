@@ -199,16 +199,6 @@ pub(in crate::app) struct RailTab<T> {
     pub(in crate::app) name: &'static str,
 }
 
-/// A sidebar `width` wide in `area`, or with `folded`, only its tab strip:
-/// where the main card, the handle and the sidebar go.
-pub(in crate::app) fn split_tabbed_sidebar(area: Rect, width: f32, limits: SidebarLimits, folded: bool) -> SidebarSplit {
-    if folded {
-        split_sidebar(area, TAB_RAIL_WIDTH, SidebarLimits { min: TAB_RAIL_WIDTH, max: TAB_RAIL_WIDTH, ..limits })
-    } else {
-        split_sidebar(area, width, limits)
-    }
-}
-
 /// Where [`draw_pane_rail`] draws the `index`th tab of a pane in `pane`:
 /// under its fold button and the line below it, if it has them.
 pub(in crate::app) fn pane_rail_tab_rect(pane: Rect, index: usize, fold_button: bool) -> Rect {
@@ -229,25 +219,13 @@ pub(in crate::app) fn tab_content_rect(sidebar: Rect) -> Rect {
     Rect::from_min_max(egui::pos2(sidebar.left() + TAB_RAIL_WIDTH, sidebar.top() + 1.0), sidebar.max - egui::vec2(1.0, 1.0))
 }
 
-/// A tabbed sidebar's frame in `sidebar`, its tab strip down the left (a
-/// button at its top that folds the sidebar to the strip and opens it
-/// again, then a tab per section), and what is left for the tab shown:
-/// none while folded. The sidebar reads as one bordered pane: the strip is
-/// recessed in the navigation pane's colour, and the picked tab takes the
-/// page's, open to the content beside it, as a page's tab is to its page.
-pub(in crate::app) fn draw_tab_rail<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    sidebar: Rect,
-    id_salt: &str,
-    tabs: &[RailTab<T>],
-    current: &mut T,
-    folded: &mut bool,
-) -> Option<Rect> {
-    draw_pane_rail(ui, sidebar, id_salt, tabs, current, folded, Some(super::ButtonIcon::NavigationPaneRight))
-}
-
-/// [`draw_tab_rail`] for one pane of a column that may stack several: only
-/// one of them has the button that folds them all, showing `fold_icon`.
+/// One pane's frame in `sidebar`, its tab strip down the left (a tab per
+/// section, under the button that folds the pane's column to its strips
+/// and opens it again, when it has `fold_icon`), and what is left for the
+/// tab shown: none while folded. The pane reads as one bordered box: the
+/// strip is recessed in the navigation pane's colour, and the picked tab
+/// takes the page's, open to the content beside it, as a page's tab is to
+/// its page.
 pub(in crate::app) fn draw_pane_rail<T: Copy + PartialEq>(
     ui: &mut Ui,
     sidebar: Rect,
