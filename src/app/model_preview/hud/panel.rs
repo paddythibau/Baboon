@@ -1506,15 +1506,6 @@ fn draw_page(ui: &mut Ui, state: &mut HudPreviewState) {
     // panes', drawn inside their own.
     let whole = Rect::from_min_max(whole.min, whole.max - Vec2::new(0.0, 1.0));
     let (menus, whole) = split_menu_strip(whole);
-    // The menu row: for now the Layout menu alone.
-    draw_in_menu_strip(ui, menus, "hud_preview_menus", |ui| {
-        let panes = &state.panes;
-        let page = LayoutPage { kind: LayoutKind::Hud, matches: &|saved| panes.matches(saved), now: &|| panes.save(Vec::new()) };
-        if let Some(change) = draw_layout_menu(ui, &page, &mut state.layout_pick, false) {
-            state.pending_layout = Some(change);
-            ui.ctx().request_repaint();
-        }
-    });
     // A new tab opens on the kind's default layout; one laid out last pass
     // is the layout as picked.
     if let Some(change) = state.layout_pick.start(ui.ctx(), LayoutKind::Hud) {
@@ -1529,6 +1520,15 @@ fn draw_page(ui: &mut Ui, state: &mut HudPreviewState) {
     let layout = state.panes.layout(&GRID, whole, &tabs);
     let panes = &state.panes;
     state.layout_pick.settle(|| panes.save(Vec::new()));
+    // The menu row: for now the Layout menu alone.
+    draw_in_menu_strip(ui, menus, "hud_preview_menus", |ui| {
+        let panes = &state.panes;
+        let page = LayoutPage { kind: LayoutKind::Hud, matches: &|saved| panes.matches(saved), now: &|| panes.save(Vec::new()) };
+        if let Some(change) = draw_layout_menu(ui, &page, &mut state.layout_pick, false) {
+            state.pending_layout = Some(change);
+            ui.ctx().request_repaint();
+        }
+    });
     in_rect(ui, layout.main, "hud_preview_screen_card", |ui| {
         draw_model_preview_section_with_header_wrap(ui, SectionKind::Bitmap, "HUD Preview", None, None, |ui, part| {
             match part {

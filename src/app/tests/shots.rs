@@ -442,6 +442,67 @@ fn app_shots_of_the_compare_view() {
 /// `BABOON_SHOT_DRAG` (`x,y,x,y`, several
 /// split by `;`) drags first, as a setup tab to another pane, and saves
 /// `model_light_dragged.png`.
+/// `BABOON_APP_SHOTS` shot of the Bitmap Preview of `BABOON_SHOT_TAG` (a
+/// `.bitmap` under `BLAM_TEST_H2EK`'s tags, in `BABOON_SHOT_GAME`'s kit),
+/// as `bitmap_{theme}.png`; with `BABOON_SHOT_DRAG` and `BABOON_SHOT_CLICK`
+/// as the Model Preview's, `bitmap_{theme}_clicked.png` after them.
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+#[ignore = "writes screenshots for a person to look at; run with BABOON_APP_SHOTS"]
+fn app_shots_of_a_bitmap_preview() {
+    let (Some(dir), Ok(root), Ok(tag)) =
+        (std::env::var_os("BABOON_APP_SHOTS"), std::env::var("BLAM_TEST_H2EK"), std::env::var("BABOON_SHOT_TAG"))
+    else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let dir = std::path::PathBuf::from(dir);
+    let subtree = tag.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned();
+    let game = std::env::var("BABOON_SHOT_GAME").map_or(GameId::Halo2, |id| id.parse().expect("a game id"));
+    let dark = std::env::var_os("BABOON_SHOT_DARK").is_some();
+    let theme = if dark { "dark" } else { "light" };
+    let mut h = Harness::shooting().with_theme(dark);
+    h.frame(Vec::new());
+    let entries = install_kit_subtree(&mut h, &root, game, &subtree);
+    let key = entry_ending_with(&entries, &tag).key.clone();
+    h.app.select_entry(key, &h.ctx.clone());
+    let started = Instant::now();
+    loop {
+        h.frame(Vec::new());
+        if h.painted.iter().any(|text| text == "Bitmap Preview") && !h.painted.iter().any(|text| text.trim() == "Refresh Bitmap") {
+            h.click("Bitmap Preview", 0);
+        }
+        if h.painted.iter().any(|text| text.trim() == "Refresh Bitmap") {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 60, "{tag} never showed: {:?}", h.painted);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..30 {
+        h.frame(Vec::new());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.shoot(&dir.join(format!("bitmap_{theme}.png")));
+    if let Ok(drags) = std::env::var("BABOON_SHOT_DRAG") {
+        for drag in drags.split(';') {
+            let parts: Vec<f32> = drag.split(',').map(|part| part.trim().parse().unwrap()).collect();
+            h.drag(egui::pos2(parts[0], parts[1]), egui::vec2(parts[2] - parts[0], parts[3] - parts[1]));
+        }
+    }
+    if let Ok(click) = std::env::var("BABOON_SHOT_CLICK") {
+        let (x, y) = click.split_once(',').expect("x,y");
+        let target = egui::pos2(x.trim().parse().unwrap(), y.trim().parse().unwrap());
+        h.frame(vec![pointer_at(target)]);
+        h.frame(vec![primary(target, true)]);
+        h.frame(vec![primary(target, false)]);
+    }
+    for _ in 0..20 {
+        h.frame(Vec::new());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.shoot(&dir.join(format!("bitmap_{theme}_clicked.png")));
+}
+
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 #[ignore = "writes screenshots for a person to look at; run with BABOON_APP_SHOTS"]

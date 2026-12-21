@@ -1,5 +1,6 @@
 //! Saved layouts for the previews' panes (`pane_grid`): each kind of
-//! preview (the level view, the Model Preview and the HUD Preview) keeps
+//! preview (the level view, the Model Preview, the HUD Preview and a
+//! bitmap's Sequences) keeps
 //! its own named layouts and its own default, in the preferences. A layout
 //! holds where every tab is, the sides' widths, the panes' heights, the tab
 //! picked in each pane, which sides are folded and, for the level view, the
@@ -48,16 +49,18 @@ pub(in crate::app) enum LayoutKind {
     Level,
     Model,
     Hud,
+    Bitmap,
 }
 
 impl LayoutKind {
-    const ALL: [Self; 3] = [Self::Level, Self::Model, Self::Hud];
+    const ALL: [Self; 4] = [Self::Level, Self::Model, Self::Hud, Self::Bitmap];
 
     fn key(self) -> &'static str {
         match self {
             Self::Level => "level",
             Self::Model => "model",
             Self::Hud => "hud",
+            Self::Bitmap => "bitmap",
         }
     }
 }
@@ -133,7 +136,7 @@ impl KindLayouts {
 /// Every kind's layouts: what the preferences keep.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub(in crate::app) struct PreviewLayouts {
-    pub(in crate::app) kinds: [KindLayouts; 3],
+    pub(in crate::app) kinds: [KindLayouts; 4],
 }
 
 impl PreviewLayouts {
@@ -322,7 +325,8 @@ pub(in crate::app) fn draw_layout_menu(ui: &mut Ui, page: &LayoutPage<'_>, pick:
         pick.name = None;
         pick.applied = None;
     }
-    let changed = !pick.capture && pick.applied.as_ref().is_none_or(|applied| !(page.matches)(applied));
+    // Not before the page has laid out its first pass.
+    let changed = pick.started && !pick.capture && pick.applied.as_ref().is_none_or(|applied| !(page.matches)(applied));
     let shown = pick.name.as_deref().unwrap_or(STANDARD);
     let label = if changed { format!("{shown} \u{2022}") } else { shown.to_owned() };
     let naming_id = egui::Id::unique(("pane_layouts_naming", page.kind));
