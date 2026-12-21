@@ -462,6 +462,11 @@ fn app_shots_of_ai_objectives() {
     let dark = std::env::var_os("BABOON_SHOT_DARK").is_some();
     let theme = if dark { "dark" } else { "light" };
     let mut h = Harness::shooting().with_theme(dark);
+    // `BABOON_SHOT_SCREEN=<width>x<height>`: a bigger window, to see whole rows.
+    if let Ok(size) = std::env::var("BABOON_SHOT_SCREEN") {
+        let (w, h_) = size.split_once('x').expect("<width>x<height>");
+        h.screen = egui::vec2(w.parse().expect("a width"), h_.parse().expect("a height"));
+    }
     h.frame(Vec::new());
     let entries = install_kit_subtree(&mut h, &root, game, &subtree);
     let key = entry_ending_with(&entries, &tag).key.clone();
@@ -474,7 +479,8 @@ fn app_shots_of_ai_objectives() {
             h.click("AI Objectives", 0);
             clicked = true;
         }
-        if clicked && started.elapsed().as_secs() > 3 {
+        // `BABOON_SHOT_PAGE_ONLY`: any tag, shot on the page it opens on.
+        if (clicked || std::env::var_os("BABOON_SHOT_PAGE_ONLY").is_some()) && started.elapsed().as_secs() > 3 {
             break;
         }
         assert!(started.elapsed().as_secs() < 120, "{tag} never showed: {:?}", h.painted);
@@ -484,12 +490,18 @@ fn app_shots_of_ai_objectives() {
     let Ok(clicks) = std::env::var("BABOON_SHOT_CLICK") else {
         return;
     };
+    // `r` before a click makes it a right-click.
     for click in clicks.split(';') {
+        let (button, click) = match click.trim().strip_prefix('r') {
+            Some(rest) => (egui::PointerButton::Secondary, rest),
+            None => (egui::PointerButton::Primary, click),
+        };
         let (x, y) = click.split_once(',').expect("x,y");
         let target = egui::pos2(x.trim().parse().unwrap(), y.trim().parse().unwrap());
+        let press = |pressed| egui::Event::PointerButton { pos: target, button, pressed, modifiers: egui::Modifiers::NONE };
         h.frame(vec![pointer_at(target)]);
-        h.frame(vec![primary(target, true)]);
-        h.frame(vec![primary(target, false)]);
+        h.frame(vec![press(true)]);
+        h.frame(vec![press(false)]);
         for _ in 0..10 {
             h.frame(Vec::new());
             std::thread::sleep(Duration::from_millis(10));

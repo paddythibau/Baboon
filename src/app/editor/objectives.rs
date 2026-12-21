@@ -16,21 +16,48 @@ use crate::core::game::{GameFacts, GameId};
 use crate::app::editor::fields::{ScriptPopoutEnd, draw_script_popout, pressed_at};
 use blam_tags::objectives::{self as obj, TaskTree};
 use crate::app::ui_kit::checkbox::CheckboxUi as _;
+use crate::app::editor::fields::{BoxPart, draw_foundation_card};
 use std::collections::{HashMap, HashSet};
 
 const SCENARIO_GROUP: u32 = u32::from_be_bytes(*b"scnr");
-const OBJECTIVE_LIST_WIDTH: f32 = 220.0;
-const ROW_HEIGHT: f32 = 26.0;
+const OBJECTIVE_LIST_WIDTH: f32 = 244.0;
+/// The objective list folded to its Show button.
+const FOLDED_LIST_WIDTH: f32 = 24.0;
+/// The room between the page's panes.
+const PANE_GAP: f32 = 8.0;
+/// A pane's inset, as the previews' panes have.
+const PANE_PADDING: f32 = 8.0;
+/// A card body's inset at either side.
+const CARD_MARGIN: f32 = 16.0;
+/// A card body's inset at its foot.
+const CARD_BOTTOM_MARGIN: f32 = 8.0;
+/// The objective list's rows from its card's sides.
+const LIST_INSET: f32 = 8.0;
+/// A card body's own left and right margin.
+fn foundation_body_margin_x() -> f32 {
+    CARD_MARGIN
+}
+/// The Tasks card's footer, as tall as the Strings Editor's.
+const FOOTER_HEIGHT: f32 = BUTTON_HEIGHT + 4.0;
+/// The objective's name box and its zone and folder dropdowns.
+const NAME_FIELD_WIDTH: f32 = 220.0;
+/// A task row's disclosure button or grip.
+/// The column a parent's chevron sits in; childless rows keep it empty, so
+/// names on one level line up.
+const DISCLOSURE_WIDTH: f32 = 16.0;
+/// A task row's height: roomy, as the Strings Editor's rows are.
+const ROW_HEIGHT: f32 = 34.0;
 /// The space between a task row's box and the controls in it, above and
 /// below.
-const ROW_INSET: f32 = 3.0;
+const ROW_INSET: f32 = 5.0;
 /// The height of a task row's controls: the row less its insets, so they sit
 /// inside its box.
 const CONTROL_HEIGHT: f32 = ROW_HEIGHT - 2.0 * ROW_INSET;
 /// The space between a task row's last column and the right of its box.
 const ROW_END_PAD: f32 = 6.0;
-/// The space between two task rows.
-const ROW_GAP: f32 = 8.0;
+/// The space between two task rows: none, a line under each parting them,
+/// as in the Strings Editor.
+const ROW_GAP: f32 = 0.0;
 /// The selected task's fields, to the right of the task table.
 const PROPERTIES_MIN_WIDTH: f32 = 320.0;
 /// The task fields panel's width beside the table in the 3D view's window.
@@ -39,8 +66,8 @@ const COMPACT_FIELDS_WIDTH: f32 = 300.0;
 const COMPACT_POPUP_WIDTH: f32 = 150.0;
 /// One priority-block column per depth: Sapien's coloured blocks left of the
 /// task names, one column per level of nesting.
-const BAR_STEP: f32 = 12.0;
-const BAR_WIDTH: f32 = 8.0;
+const BAR_STEP: f32 = 10.0;
+const BAR_WIDTH: f32 = 6.0;
 /// The block colours, in the order Sapien hands them out: down each list's
 /// priority levels, then on to the next depth.
 const BAR_COLORS: [egui::Color32; 10] = [
@@ -122,6 +149,9 @@ pub(in crate::app) struct ObjectivesViewState {
     /// gap between two blocks), shown next frame.
     hint: Option<&'static str>,
     hint_next: Option<&'static str>,
+    /// The clickable gaps between priority blocks the rows found, handled
+    /// once every row is drawn so the row below never covers one.
+    seams: Vec<TieSeam>,
     /// The bottom of the last task row drawn: a click in the table below it
     /// selects nothing.
     rows_bottom: f32,
@@ -156,6 +186,16 @@ pub(in crate::app) struct ObjectivesViewState {
     /// The page's Objectives list is folded away, so the task fields take its
     /// width.
     list_folded: bool,
+    /// The Task and Conditions columns' widths on the page, once dragged.
+    column_widths: [Option<f32>; 2],
+    /// A Scroll to Top (`false`) or Scroll to Bottom (`true`) to make.
+    scroll_edge: Option<bool>,
+    /// Whether the task table can scroll up, or down, from where it is.
+    can_scroll: (bool, bool),
+    /// How far the task table scrolls, top to bottom.
+    scroll_room: f32,
+    /// What a task's right-click menu picked, done once the rows are drawn.
+    task_action: Option<TaskAction>,
     /// Drawn this frame in the 3D view's floating window rather than the
     /// page's tab: narrower columns, the fields panel beside the table or
     /// below it, and no objective list (the 3D view's Hierarchy picks it).
@@ -435,28 +475,33 @@ pub(in crate::app) fn draw_objectives_page(
     state.objective = state.objective.min(count.saturating_sub(1));
 
     state.compact = false;
-    let page = ui
-        .horizontal_top(|ui| {
-            if state.list_folded {
-                if icon_button(ui, ButtonIcon::Right, "Show the objectives", true, text_dark()).clicked() {
-                    state.list_folded = false;
-                }
-            } else {
-                ui.vertical(|ui| {
-                    ui.set_width(OBJECTIVE_LIST_WIDTH);
-                    draw_objective_list(ui, tag, state, edit);
-                });
+    // Bordered panes side by side, as the previews' are: the objective
+    // list, then the objective's tasks, then the selected task's fields.
+    let area = ui.available_rect_before_wrap();
+    let page = ui.allocate_rect(area, Sense::hover());
+    let list_width = if state.list_folded { FOLDED_LIST_WIDTH } else { OBJECTIVE_LIST_WIDTH };
+    let list = egui::Rect::from_min_size(area.min, egui::vec2(list_width, area.height()));
+    // A card alone needs no pane's border round it.
+    draw_unframed_pane(ui, list, "objective_list_pane", |ui| {
+        if state.list_folded {
+            if icon_button(ui, ButtonIcon::Right, "Show the objectives", true, text_dark()).clicked() {
+                state.list_folded = false;
             }
-            ui.separator();
-            ui.vertical(|ui| {
-                if count == 0 {
-                    ui.label(RichText::new("The scenario has no AI objectives. Make one with New objective.").color(subtle_dark()));
-                } else {
-                    draw_objective(ui, tag, &objectives_path, state, edit);
-                }
-            });
-        })
-        .response;
+        } else {
+            draw_objective_list(ui, tag, state, edit);
+        }
+    });
+    let rest = area.with_min_x(list.right() + PANE_GAP);
+    if count == 0 {
+        draw_unframed_pane(ui, rest, "objective_pane", |ui| {
+            ui.label(RichText::new("The scenario has no AI objectives. Make one with New objective.").color(subtle_dark()));
+        });
+    } else {
+        let mut rest_ui = ui.new_child(
+            egui::UiBuilder::new().id_salt("objective_panes").max_rect(rest).layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        draw_objective(&mut rest_ui, tag, &objectives_path, state, edit);
+    }
     draw_list_dialog(ui, tag, state, edit);
     state.typing = ui.ctx().egui_wants_keyboard_input();
     // A click anywhere else hands the arrow keys back.
@@ -511,20 +556,20 @@ fn draw_objective_list(ui: &mut Ui, tag: &TagFile, state: &mut ObjectivesViewSta
     let has_folders = obj::objectives_have_folders(tag);
     let structural = edit.editable && !edit.structure_locked;
     let mut action: Option<(usize, ObjectiveAction)> = None;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Objectives").strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button(ui, ButtonIcon::Left, "Fold the objectives away, giving the task fields their room", true, text_dark())
+    draw_foundation_card(ui, "Objectives", "objective_list_card", |ui, part| match part {
+        BoxPart::Trailing => {
+            if icon_button(ui, ButtonIcon::Left, "Fold the objectives away, giving the task fields their room", true, foundation_block_text())
                 .clicked()
             {
                 state.list_folded = true;
             }
-        });
-    });
-    if structural {
-        ui.horizontal(|ui| {
+        }
+        BoxPart::Controls => {
+            if !structural {
+                return;
+            }
             let max = obj::max_objectives(tag);
-            if icon_text_button(ui, ButtonIcon::Add, "New objective", count < max)
+            if icon_text_button(ui, ButtonIcon::Add, "New Objective", count < max)
                 .on_hover_text("Make an objective: you pick its name, zone and folder.")
                 .on_disabled_hover_text(format!("The scenario has the most objectives it can have ({max})."))
                 .clicked()
@@ -532,49 +577,98 @@ fn draw_objective_list(ui: &mut Ui, tag: &TagFile, state: &mut ObjectivesViewSta
                 state.dialog = Some(new_objective_dialog(tag, state, has_folders));
             }
             if has_folders
-                && icon_text_button(ui, ButtonIcon::Add, "New folder", true)
+                && icon_text_button(ui, ButtonIcon::Add, "New Folder", true)
                     .on_hover_text("Make a folder to sort objectives into.")
                     .clicked()
             {
                 state.dialog = Some(ListDialog::NewFolder { name: String::new(), focused: false });
             }
-        });
+        }
+        BoxPart::Body => {
+            // The rows 8 from the card's sides, as from its top, past the
+            // card's usual 16.
+            let inset = foundation_body_margin_x() - LIST_INSET;
+            let room = ui.available_rect_before_wrap().expand2(egui::vec2(inset, 0.0));
+            let mut list = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(*ui.layout()));
+            draw_objective_entries(&mut list, tag, state, count, has_folders, structural, &mut action);
+            let used = list.min_rect().shrink2(egui::vec2(inset, 0.0));
+            ui.allocate_rect(used, Sense::hover());
+        }
+    });
+    if let Some((o, action)) = action {
+        objective_action(ui.ctx(), tag, state, edit, o, action);
     }
+}
+
+/// The objective list's rows: folders first, then objectives in none.
+fn draw_objective_entries(
+    ui: &mut Ui,
+    tag: &TagFile,
+    state: &mut ObjectivesViewState,
+    count: usize,
+    has_folders: bool,
+    structural: bool,
+    action: &mut Option<(usize, ObjectiveAction)>,
+) {
     ScrollArea::vertical().id_salt("objective_list").auto_shrink([false, false]).show(ui, |ui| {
         if !has_folders {
             for o in 0..count {
-                objective_entry(ui, tag, state, o, structural, &mut action);
+                objective_entry(ui, tag, state, o, structural, action);
             }
-            list_background(ui, tag, structural, &mut action);
+            list_background(ui, tag, structural, action);
             return;
         }
         let folders = tree_folders(tag, state);
         for &f in &folders {
             let name = obj::editor_folder_name(tag, f).unwrap_or_default();
             let members: Vec<usize> = (0..count).filter(|&o| obj::objective_folder(tag, o) == Some(f)).collect();
-            egui::CollapsingHeader::new(if name.is_empty() { format!("folder {f}") } else { name })
-                .id_salt(("objective_folder", f))
-                .default_open(true)
-                .show(ui, |ui| {
-                    for &o in &members {
-                        objective_entry(ui, tag, state, o, structural, &mut action);
-                    }
-                    if members.is_empty() {
-                        ui.label(RichText::new("empty").color(subtle_dark()))
-                            .on_hover_text("Put an objective in it with the folder box above its tasks.");
-                    }
-                });
+            let name = if name.is_empty() { format!("folder {f}") } else { name };
+            folder_entry(ui, f, &name, |ui| {
+                for &o in &members {
+                    objective_entry(ui, tag, state, o, structural, action);
+                }
+                if members.is_empty() {
+                    ui.label(RichText::new("empty").color(subtle_dark()))
+                        .on_hover_text("Put an objective in it with the folder box above its tasks.");
+                }
+            });
         }
         // Objectives in no folder (or in one this list doesn't show) sit
         // under Objectives itself, after the folders.
         for o in (0..count).filter(|&o| obj::objective_folder(tag, o).is_none_or(|f| !folders.contains(&f))) {
-            objective_entry(ui, tag, state, o, structural, &mut action);
+            objective_entry(ui, tag, state, o, structural, action);
         }
-        list_background(ui, tag, structural, &mut action);
+        list_background(ui, tag, structural, action);
     });
-    if let Some((o, action)) = action {
-        objective_action(ui.ctx(), tag, state, edit, o, action);
+}
+
+/// A folder in the objective list: a row as wide as the list with the left
+/// pane's small chevron and the folder's name, which shows or hides the
+/// objectives in it, drawn indented below.
+fn folder_entry(ui: &mut Ui, f: usize, name: &str, contents: impl FnOnce(&mut Ui)) {
+    let id = ui.make_persistent_id(("objective_folder", f));
+    let mut folder = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), Sense::click());
+    if row.clicked() {
+        folder.toggle(ui);
     }
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&row, false);
+        if row.hovered() {
+            ui.painter().rect(rect, visuals.corner_radius, visuals.weak_bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+        }
+        let pad = ui.spacing().button_padding.x;
+        let chevron = rect.left_center() + egui::vec2(pad + 4.0, 0.0);
+        crate::app::ui_kit::button_icons::paint_disclosure_chevron(ui, chevron, folder.openness(ui.ctx()));
+        ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
+            chevron + egui::vec2(4.0 + pad, 0.0),
+            egui::Align2::LEFT_CENTER,
+            name,
+            egui::TextStyle::Body.resolve(ui.style()),
+            visuals.text_color(),
+        );
+    }
+    folder.show_body_indented(&row, ui, contents);
 }
 
 /// The empty space below the objective list: right-click it to paste an
@@ -618,9 +712,9 @@ fn objective_menu(
         None => {
             item(ui, structural && held.is_some() && !full, ButtonIcon::Paste, &paste_label, ObjectiveAction::Paste);
             ui.separator();
-            item(ui, structural && !full, ButtonIcon::Add, "New objective…", ObjectiveAction::NewObjective);
+            item(ui, structural && !full, ButtonIcon::Add, "New Objective…", ObjectiveAction::NewObjective);
             if obj::objectives_have_folders(tag) {
-                item(ui, structural, ButtonIcon::Add, "New folder…", ObjectiveAction::NewFolder);
+                item(ui, structural, ButtonIcon::Add, "New Folder…", ObjectiveAction::NewFolder);
             }
         }
     }
@@ -721,8 +815,42 @@ fn objective_entry(
     let Some(objective) = obj::objective(tag, o) else { return };
     let tasks = objective.field("tasks").and_then(|f| f.as_block()).map_or(0, |b| b.len());
     let name = string_id(&objective, "name");
-    let label = format!("{} ({tasks})", if name.is_empty() { format!("objective {o}") } else { name });
-    let entry = ui.selectable_label(state.objective == o, label);
+    let name = if name.is_empty() { format!("objective {o}") } else { name };
+    // As wide as the list, its name at the left and its task count in a
+    // column at the right, muted.
+    let selected = state.objective == o;
+    let (rect, entry) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&entry, false);
+        // Picked as the left navigation pane picks a row: half the
+        // selection colour, its full-strength border, and the name in the
+        // strongest text, so it stands out in either theme.
+        if selected {
+            let selection = ui.visuals().selection;
+            ui.painter().rect(rect, visuals.corner_radius, selection.bg_fill.gamma_multiply(0.5), selection.stroke, egui::StrokeKind::Inside);
+        } else if entry.hovered() {
+            ui.painter().rect(rect, visuals.corner_radius, visuals.weak_bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+        }
+        let name_color = if selected { ui.visuals().strong_text_color() } else { visuals.text_color() };
+        let pad = ui.spacing().button_padding.x;
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let count = ui.painter().text(
+            rect.right_center() - egui::vec2(pad, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            tasks.to_string(),
+            font.clone(),
+            subtle_dark(),
+        );
+        // The name stops short of the count.
+        let room = rect.with_max_x(count.left() - pad);
+        ui.painter().with_clip_rect(room.intersect(ui.clip_rect())).text(
+            rect.left_center() + egui::vec2(pad, 0.0),
+            egui::Align2::LEFT_CENTER,
+            name,
+            font,
+            name_color,
+        );
+    }
     if entry.clicked() && state.objective != o {
         state.objective = o;
         state.clear_selection();
@@ -744,17 +872,22 @@ fn objective_name(
     if state.renaming_objective.as_ref().is_some_and(|(ro, ..)| *ro != o) {
         state.renaming_objective = None;
     }
+    // One box, the same id whether typing in it or not, so a click in it
+    // keeps the focus as it starts the rename.
+    let id = ui.make_persistent_id(("objective_name", o));
     let Some((_, text, focused)) = state.renaming_objective.as_mut() else {
-        let label = ui.add(egui::Label::new(RichText::new(name).strong()).sense(Sense::click()));
-        if edit.editable && !edit.structure_locked {
-            let label = label.on_hover_cursor(egui::CursorIcon::Text).on_hover_text("Click to rename the objective.");
-            if label.clicked() {
-                state.renaming_objective = Some((o, name.to_owned(), false));
-            }
+        if !edit.editable || edit.structure_locked {
+            ui.label(RichText::new(name).strong());
+            return;
+        }
+        let mut shown = name.to_owned();
+        let response = ui.add(egui::TextEdit::singleline(&mut shown).id(id).desired_width(NAME_FIELD_WIDTH).min_size(egui::vec2(0.0, CONTROL_HEIGHT)).align(egui::Align2::LEFT_CENTER));
+        if response.has_focus() {
+            state.renaming_objective = Some((o, name.to_owned(), true));
         }
         return;
     };
-    let response = ui.add(egui::TextEdit::singleline(text).desired_width(220.0));
+    let response = ui.add(egui::TextEdit::singleline(text).id(id).desired_width(NAME_FIELD_WIDTH).min_size(egui::vec2(0.0, CONTROL_HEIGHT)).align(egui::Align2::LEFT_CENTER));
     if !*focused {
         response.request_focus();
         *focused = true;
@@ -801,7 +934,7 @@ fn draw_list_dialog(ui: &Ui, tag: &TagFile, state: &mut ObjectivesViewState, edi
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let problem = match &mut dialog {
             ListDialog::NewFolder { name, focused } => {
-                ui.heading("New folder");
+                ui.heading("New Folder");
                 ui.add_space(6.0);
                 ui.label("Name");
                 let field = ui.add(egui::TextEdit::singleline(name).hint_text("folder name").desired_width(f32::INFINITY));
@@ -819,7 +952,7 @@ fn draw_list_dialog(ui: &Ui, tag: &TagFile, state: &mut ObjectivesViewState, edi
                 }
             }
             ListDialog::NewObjective { name, zone, folder, focused } => {
-                ui.heading("New objective");
+                ui.heading("New Objective");
                 ui.add_space(6.0);
                 ui.label("Name");
                 let field = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
@@ -860,7 +993,7 @@ fn draw_list_dialog(ui: &Ui, tag: &TagFile, state: &mut ObjectivesViewState, edi
                 let (name, tasks) = obj::objective(tag, objective).map_or((String::new(), 0), |o| {
                     (string_id(&o, "name"), o.field("tasks").and_then(|f| f.as_block()).map_or(0, |b| b.len()))
                 });
-                ui.heading("Delete objective");
+                ui.heading("Delete Objective");
                 ui.add_space(6.0);
                 ui.label(format!("Delete {name} and its {tasks} task{}?", if tasks == 1 { "" } else { "s" }));
                 ui.add_space(4.0);
@@ -876,7 +1009,7 @@ fn draw_list_dialog(ui: &Ui, tag: &TagFile, state: &mut ObjectivesViewState, edi
             }
             ListDialog::CopyObjective { objective, keep } => {
                 let name = obj::objective(tag, *objective).map(|o| string_id(&o, "name")).unwrap_or_default();
-                ui.heading("Copy objective");
+                ui.heading("Copy Objective");
                 ui.add_space(6.0);
                 ui.label(format!("Copy {name} to paste here or into another scenario of this game."));
                 ui.add_space(4.0);
@@ -1057,24 +1190,164 @@ fn draw_objective(
         state.collapsed.clear();
         state.collapsed_for = (o, task_count);
     }
-    state.picked.retain(|&t| t < task_count);
-    if state.selected.is_some_and(|t| t >= task_count) {
-        state.selected = None;
-    }
-    if state.anchor.is_some_and(|t| t >= task_count) {
-        state.anchor = state.selected;
+    // Forget tasks that are gone, unless this frame's own edits (a paste or
+    // a duplicate, selecting its copies) have yet to land: egui may draw the
+    // frame a second time before they do.
+    if !edit.ops.objective_ops.iter().any(|op| op.objective == o) {
+        state.picked.retain(|&t| t < task_count);
+        if state.selected.is_some_and(|t| t >= task_count) {
+            state.selected = None;
+        }
+        if state.anchor.is_some_and(|t| t >= task_count) {
+            state.anchor = state.selected;
+        }
     }
 
-    // Header: the objective's name and default zone, as Sapien's window
-    // opens with.
+    if state.compact {
+        objective_header(ui, tag, o, &objective, state, edit);
+        draw_tasks(ui, tag, o, &objective, &tasks_path, task_count, state, edit);
+        return;
+    }
+    // The page: the objective and its tasks in one pane, the selected
+    // task's fields in another beside it.
+    let area = ui.available_rect_before_wrap();
+    ui.allocate_rect(area, Sense::hover());
+    let kungfu = has_kungfu(&objective);
+    let bars = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_outer_margin + 4.0;
+    // As wide as the table's rows (narrower when the page is).
+    let frame = 2.0 * CARD_MARGIN;
+    let fit = ColumnLayout::sized(kungfu, state.column_widths).row_width() + bars + frame;
+    let tasks_width = fit.min((area.width() - PANE_GAP - PROPERTIES_MIN_WIDTH).max(area.width() * 0.5));
+    let tasks_rect = area.with_max_x(area.left() + tasks_width);
+    let fields_rect = area.with_min_x(tasks_rect.right() + PANE_GAP);
+    let mut fields: Option<FieldsPane> = None;
+    draw_unframed_pane(ui, tasks_rect, ("objective_tasks_pane", o), |ui| {
+        draw_foundation_card(ui, "Objective", "objective_card", |ui, part| {
+            if part == BoxPart::Body {
+                objective_header(ui, tag, o, &objective, state, edit);
+            }
+        });
+        fields = draw_tasks(ui, tag, o, &objective, &tasks_path, task_count, state, edit);
+    });
+    let title = fields.as_ref().map_or_else(|| "Task".to_owned(), |pane| format!("Task: {}", pane.name));
+    draw_unframed_pane(ui, fields_rect, ("objective_fields_pane", o), |ui| {
+        draw_foundation_card(ui, &title, "objective_task_card", |ui, part| {
+            if part != BoxPart::Body {
+                return;
+            }
+            match &fields {
+                Some(pane) => {
+                    if let Some(element) = objective.field("tasks").and_then(|f| f.as_block()).and_then(|b| b.element(pane.task)) {
+                        draw_selected_task(ui, &element, &format!("{tasks_path}[{}]", pane.task), o, pane.task, state, edit);
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("Select a task to see all of its fields.").color(subtle_dark()));
+                    // Down to the page's foot, as the cards beside it.
+                    ui.allocate_space(egui::vec2(0.0, ui.available_height()));
+                }
+            }
+        });
+    });
+}
+
+/// `contents` in `rect`, cut to it: a pane holding one card, which is
+/// border enough.
+fn draw_unframed_pane(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    contents: impl FnOnce(&mut Ui),
+) {
+    // Inset top and bottom as a bordered pane's cards are, so the cards
+    // across the page line up.
+    let rect = rect.shrink2(egui::vec2(0.0, PANE_PADDING));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new().id_salt(salt).max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    // A little past its edges, so the cards' own borders on them show.
+    child.set_clip_rect(child.clip_rect().intersect(rect.expand(2.0)));
+    contents(&mut child);
+}
+
+/// The Tasks card's footer, as the Strings Editor's: About, then how many
+/// tasks there are, are selected and are copied, and Scroll to Bottom at
+/// the right. A band across the card's foot, its bottom corners rounded.
+fn draw_tasks_footer(ui: &mut Ui, tree: &TaskTree, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>) {
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), FOOTER_HEIGHT), Sense::hover());
+    // Out over the card body's margins, to its edges and its foot.
+    let band = egui::Rect::from_min_max(
+        egui::pos2(row.left() - CARD_MARGIN, row.top()),
+        egui::pos2(row.right() + CARD_MARGIN, row.bottom() + CARD_BOTTOM_MARGIN),
+    );
+    let background = ui.painter().add(egui::Shape::Noop);
+    paint_frame_band(
+        ui,
+        background,
+        band,
+        egui::CornerRadius::same(crate::app::editor::fields::FOUNDATION_CONTAINER_RADIUS as u8),
+        egui::Stroke::new(1.0, foundation_block_edge()),
+        foundation_block_bar(),
+        false,
+    );
+    let mut footer = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(band.shrink2(egui::vec2(6.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    edit.out.objectives_help_requested |=
+        icon_button(&mut footer, ButtonIcon::About, "Open the AI Objectives documentation", true, text_dark()).clicked();
+    let count = tree.len();
+    let noun = if count == 1 { "task" } else { "tasks" };
+    let mut counts = egui::text::LayoutJob::default();
+    let style = footer.style().clone();
+    let mut add = |text: String, color: egui::Color32| {
+        RichText::new(text).color(color).append_to(&mut counts, &style, egui::FontSelection::Default, egui::Align::Center);
+    };
+    add(format!("{count} {noun} · "), subtle_dark());
+    add(format!("{} selected", state.picked_tasks().len()), text_dark());
+    if let Some(copies) = &state.clipboard {
+        add(" · ".to_owned(), subtle_dark());
+        add(format!("{} copied", copies.0.len()), text_dark());
+    }
+    footer.label(counts);
+    footer.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if icon_text_button(ui, ButtonIcon::JumpDown, "Scroll to Bottom", state.can_scroll.1).clicked() {
+            state.scroll_edge = Some(true);
+        }
+        // What the pointer is over (a gap between priority blocks, say).
+        if let Some(hint) = state.hint {
+            ui.add(egui::Label::new(RichText::new(hint).color(subtle_dark())).truncate());
+        }
+    });
+}
+
+/// The selected task, for the page's fields pane.
+struct FieldsPane {
+    task: usize,
+    name: String,
+}
+
+/// The objective's name, default zone and folder, as Sapien's window opens
+/// with.
+fn objective_header(
+    ui: &mut Ui,
+    tag: &TagFile,
+    o: usize,
+    objective: &blam_tags::TagStruct<'_>,
+    state: &mut ObjectivesViewState,
+    edit: &mut FieldEditContext<'_>,
+) {
     let zone_name = usize::try_from(objective.read_block_index("zone index"))
         .ok()
         .and_then(|z| tag.root().field("zones")?.as_block()?.element(z))
         .map(|zone| string_id(&zone, "name"))
         .unwrap_or_else(|| "none".to_owned());
-    ui.horizontal(|ui| {
-        objective_name(ui, tag, o, &string_id(&objective, "name"), state, edit);
-        ui.label(RichText::new("zone:").color(subtle_dark()));
+    egui::Grid::new(("objective_fields", o)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label(RichText::new("Objective Name").color(subtle_dark()));
+        ui.horizontal(|ui| objective_name(ui, tag, o, &string_id(objective, "name"), state, edit));
+        ui.end_row();
+        ui.label(RichText::new("Zone").color(subtle_dark()));
         let current = usize::try_from(objective.read_block_index("zone index")).ok();
         if edit.editable {
             let zones = obj::zone_names(tag);
@@ -1084,7 +1357,7 @@ fn draw_objective(
                 None => "none".to_owned(),
             };
             let areas = obj::task_area_count(tag, o);
-            let combo = egui::ComboBox::from_id_salt(("objective_zone_of", o)).selected_text(shown(zone)).width(160.0).show_ui(
+            let combo = egui::ComboBox::from_id_salt(("objective_zone_of", o)).selected_text(shown(zone)).width(NAME_FIELD_WIDTH).show_ui(
                 ui,
                 |ui| {
                     for (z, name) in zones.iter().enumerate() {
@@ -1105,14 +1378,15 @@ fn draw_objective(
         } else {
             ui.label(RichText::new(zone_name.clone()).color(subtle_dark()));
         }
+        ui.end_row();
         if obj::objectives_have_folders(tag) {
-            ui.label(RichText::new("folder:").color(subtle_dark()));
+            ui.label(RichText::new("Folder").color(subtle_dark()));
             let current = obj::objective_folder(tag, o);
             if edit.editable {
                 let mut folder = current;
                 let folders = tree_folders(tag, state);
                 ui.scope(|ui| {
-                    ui.set_max_width(180.0);
+                    ui.set_max_width(NAME_FIELD_WIDTH);
                     folder_combo(ui, tag, ("objective_folder_of", o), &folders, &mut folder);
                 });
                 if folder != current {
@@ -1122,12 +1396,28 @@ fn draw_objective(
                 let name = current.and_then(|f| obj::editor_folder_name(tag, f)).unwrap_or_else(|| "none".to_owned());
                 ui.label(RichText::new(name).color(subtle_dark()));
             }
+            ui.end_row();
         }
     });
+}
 
+/// The objective's tasks: the toolbar and the table, with the selected
+/// task's fields beside or below it in the floating window. On the page,
+/// a Tasks card, and the selected task for the fields pane beside it.
+#[allow(clippy::too_many_arguments)]
+fn draw_tasks(
+    ui: &mut Ui,
+    tag: &TagFile,
+    o: usize,
+    objective: &blam_tags::TagStruct<'_>,
+    tasks_path: &str,
+    task_count: usize,
+    state: &mut ObjectivesViewState,
+    edit: &mut FieldEditContext<'_>,
+) -> Option<FieldsPane> {
     #[cfg(test)]
     state.rows.clear();
-    let tree = match obj::read_task_tree(objective) {
+    let tree = match obj::read_task_tree(*objective) {
         Ok(tree) => tree,
         Err(error) => {
             ui.label(RichText::new(format!("This objective's task tree is broken: {error}.")).color(error_text()));
@@ -1138,7 +1428,7 @@ fn draw_objective(
             {
                 edit.ops.objective_ops.push(ObjectiveOp { objective: o, edit: ObjectiveEdit::RebuildTree });
             }
-            return;
+            return None;
         }
     };
 
@@ -1153,35 +1443,49 @@ fn draw_objective(
         keep_script_draft(tag, state, edit);
         state.script_popout = None;
     }
-    draw_toolbar(ui, tag, &tree, state, edit, structural);
+    if state.renaming.as_ref().is_some_and(|(ro, rt, ..)| *ro != o || *rt >= task_count) {
+        state.renaming = None;
+    }
+    let root = tag.root();
+    let visible = visible_rows(&tree, &state.collapsed);
+    let kungfu = has_kungfu(objective);
+    let bars = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_outer_margin + 4.0;
+    let table = TaskTable { objective, tree: &tree, visible: &visible, tasks_path, structural };
+    if !state.compact {
+        draw_foundation_card(ui, "", "objective_tasks_card", |ui, part| match part {
+            BoxPart::Controls => draw_toolbar_buttons(ui, tag, &tree, state, edit, structural),
+            BoxPart::Trailing => {
+                if icon_text_button(ui, ButtonIcon::JumpUp, "Scroll to Top", state.can_scroll.0).clicked() {
+                    state.scroll_edge = Some(false);
+                }
+            }
+            BoxPart::Body => {
+                if state.keyboard && edit.editable && !state.typing && !ui.ctx().egui_wants_keyboard_input() {
+                    handle_keys(ui, tag, &tree, state, edit, structural);
+                }
+                ui.add_space(4.0);
+                // Only the table scrolls: the footer stays at the page's end.
+                // The card's own bottom margin is below the footer already.
+                let height = (ui.available_height() - FOOTER_HEIGHT - ui.spacing().item_spacing.y).max(0.0);
+                let size = egui::vec2(ui.available_width(), height);
+                let columns = ColumnLayout::sized(kungfu, state.column_widths);
+                draw_task_table(ui, size, &root, &table, columns, state, edit);
+                apply_task_action(tag, &tree, state, edit);
+                draw_tasks_footer(ui, &tree, state, edit);
+            }
+        });
+        let tasks = objective.field("tasks").and_then(|f| f.as_block());
+        return state.selected.and_then(|task| {
+            let element = tasks?.element(task)?;
+            Some(FieldsPane { task, name: string_id(&element, "name") })
+        });
+    }
+    ui.horizontal(|ui| draw_toolbar_buttons(ui, tag, &tree, state, edit, structural));
+    draw_toolbar_hint(ui, state);
     if state.keyboard && edit.editable && !state.typing && !ui.ctx().egui_wants_keyboard_input() {
         handle_keys(ui, tag, &tree, state, edit, structural);
     }
     ui.add_space(4.0);
-
-    if state.renaming.as_ref().is_some_and(|(ro, rt, ..)| *ro != o || *rt >= task_count) {
-        state.renaming = None;
-    }
-
-    let root = tag.root();
-    let visible = visible_rows(&tree, &state.collapsed);
-    let kungfu = has_kungfu(&objective);
-    let bars = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_outer_margin + 4.0;
-    let table = TaskTable { objective: &objective, tree: &tree, visible: &visible, tasks_path: &tasks_path, structural };
-    if !state.compact {
-        // The task table on the left, as wide as its rows (narrower when the
-        // window is), and the selected task's fields in the rest.
-        let columns = ColumnLayout::full(kungfu);
-        let fit = columns.row_width() + bars;
-        let table_width = fit.min((ui.available_width() - PROPERTIES_MIN_WIDTH).max(ui.available_width() * 0.5));
-        ui.horizontal_top(|ui| {
-            let size = egui::vec2(table_width, ui.available_height());
-            draw_task_table(ui, size, &root, &table, columns, state, edit);
-            ui.separator();
-            ui.vertical(|ui| draw_fields_panel(ui, &table, state, edit));
-        });
-        return;
-    }
     // The floating window: the fields beside the table while both fit,
     // else below it.
     let room = ui.available_width();
@@ -1201,6 +1505,8 @@ fn draw_objective(
         ui.separator();
         draw_fields_panel(ui, &table, state, edit);
     }
+    apply_task_action(tag, &tree, state, edit);
+    None
 }
 
 /// What the task table and the fields panel draw from.
@@ -1226,20 +1532,43 @@ fn draw_task_table(
     let compact = state.compact;
     let drawn = ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_width(size.x);
-        ScrollArea::both()
-            .id_salt(("objective_tasks", o, compact))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        // All of its room, however little the rows need, so the footer
+        // below sits at the page's foot.
+        ui.set_min_height(size.y);
+        // The header stays above the rows as they scroll down, and moves
+        // across with them, by where the rows were scrolled to last frame.
+        let salt = ("objective_tasks", o, compact);
+        let scrolled = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(salt)).map_or(0.0, |s| s.clamped_offset().x);
+        let (band, _) = ui.allocate_exact_size(egui::vec2(size.x, TABLE_HEADER_HEIGHT), Sense::hover());
+        let mut header = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_size(
+                    band.min - egui::vec2(scrolled, 0.0),
+                    egui::vec2(columns.row_width().max(size.x + scrolled), band.height()),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        header.set_clip_rect(band.intersect(ui.clip_rect()));
+        header.style_mut().interaction.selectable_labels = false;
+        let widths = (!compact).then_some(&mut state.column_widths);
+        draw_header_row(&mut header, &columns, widths);
+        let mut area = ScrollArea::both().id_salt(salt).auto_shrink([false, false]);
+        if let Some(bottom) = state.scroll_edge.take() {
+            // How far the table could scroll last frame is its end.
+            area = area.vertical_scroll_offset(if bottom { state.scroll_room } else { 0.0 });
+        }
+        area.show(ui, |ui| {
                 // Nothing in the table is text to select: a drag across it
                 // moves a task.
                 ui.style_mut().interaction.selectable_labels = false;
                 // A little air between rows, so one task's cells don't run
                 // into the next's. The priority blocks bridge it.
                 ui.spacing_mut().item_spacing.y = ROW_GAP;
-                draw_header_row(ui, &columns);
                 state.rows_bottom = f32::NEG_INFINITY;
                 let tasks = table.objective.field("tasks").and_then(|f| f.as_block());
                 for (index, &(task, depth)) in table.visible.rows.iter().enumerate() {
+                    // Every other row as drawn, parents and gates alike.
+                    let banded = index % 2 == 1;
                     let Some(element) = tasks.and_then(|b| b.element(task)) else { continue };
                     let row = RowContext {
                         tree: table.tree,
@@ -1252,14 +1581,21 @@ fn draw_task_table(
                         structural: table.structural,
                         columns,
                         compact,
+                        banded,
                     };
                     draw_task_row(ui, root, &element, row, state, edit);
                 }
+                draw_tie_seams(ui, o, state, edit);
                 if table.tree.is_empty() {
-                    ui.label(RichText::new("No tasks. Add one with Add task.").color(subtle_dark()));
+                    ui.label(RichText::new("No tasks. Add one with Add Task.").color(subtle_dark()));
                 }
-            });
+            })
     });
+    let scrolled = &drawn.inner;
+    let room = (scrolled.content_size.y - scrolled.inner_rect.height()).max(0.0);
+    let offset = scrolled.state.clamped_offset().y;
+    state.can_scroll = (offset > 0.5, offset < room - 0.5);
+    state.scroll_room = room;
     // A click on the table below the rows selects nothing, so Add makes a
     // new task rather than copies.
     let rows_bottom = state.rows_bottom;
@@ -1283,6 +1619,8 @@ fn draw_fields_panel(
     if let Some(task) = state.selected
         && let Some(element) = table.objective.field("tasks").and_then(|f| f.as_block()).and_then(|b| b.element(task))
     {
+        // On the page, the card's header names it; here, a line.
+        ui.label(RichText::new(format!("Task: {}", string_id(&element, "name"))).strong());
         draw_selected_task(ui, &element, &format!("{}[{task}]", table.tasks_path), o, task, state, edit);
     } else {
         ui.label(RichText::new("Select a task to see all of its fields.").color(subtle_dark()));
@@ -1336,7 +1674,8 @@ fn paste(tree: &TaskTree, state: &mut ObjectivesViewState, edit: &mut FieldEditC
     state.select_all_of(tree.len()..tree.len() + count);
 }
 
-fn draw_toolbar(
+/// The task toolbar's buttons, laid out in `ui`'s row.
+fn draw_toolbar_buttons(
     ui: &mut Ui,
     tag: &TagFile,
     tree: &TaskTree,
@@ -1347,9 +1686,9 @@ fn draw_toolbar(
     let o = state.objective;
     let selected = state.selected;
     let picked = state.picked_tasks().len();
-    ui.horizontal(|ui| {
+    {
         let (add_label, add_tip) = match picked {
-            0 => ("Add task".to_owned(), "A new task at the end of the top level, as Sapien's Add makes one".to_owned()),
+            0 => ("Add Task".to_owned(), "A new task at the end of the top level, as Sapien's Add makes one".to_owned()),
             1 => (
                 "Duplicate".to_owned(),
                 "Ctrl+D: a copy of the selected task just below it, at the same priority. \
@@ -1368,7 +1707,7 @@ fn draw_toolbar(
         if icon_text_button(ui, add_icon, add_label, structural).on_hover_text(add_tip).clicked() {
             add_or_duplicate(tree, state, edit);
         }
-        if icon_text_button(ui, ButtonIcon::Add, "Add child", structural && selected.is_some())
+        if icon_text_button(ui, ButtonIcon::Add, "Add Child", structural && selected.is_some())
             .on_hover_text("A new task at the end of the selected task's children")
             .clicked()
             && let Some(parent) = selected
@@ -1407,7 +1746,11 @@ fn draw_toolbar(
         {
             paste(tree, state, edit);
         }
-    });
+    }
+}
+
+/// What the pointer is over in the task table, or how to work it.
+fn draw_toolbar_hint(ui: &mut Ui, state: &ObjectivesViewState) {
     // What the pointer is over, or how to work the table. On a line of its
     // own, where a tooltip would cover the rows it is about.
     let hint = state.hint.unwrap_or(
@@ -1432,8 +1775,10 @@ fn move_op(kind: u8, task: usize) -> ObjectiveEdit {
 enum Shortcut {
     Duplicate,
     Copy,
+    Cut,
     Paste,
     Delete,
+    Rename,
     Deselect,
 }
 
@@ -1470,8 +1815,14 @@ fn handle_keys(
         if i.consume_key(egui::Modifiers::COMMAND, egui::Key::C) {
             picked = picked.or(Some(Shortcut::Copy));
         }
+        if i.consume_key(egui::Modifiers::COMMAND, egui::Key::X) {
+            picked = picked.or(Some(Shortcut::Cut));
+        }
         if i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) {
             picked = picked.or(Some(Shortcut::Delete));
+        }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::F2) {
+            picked = picked.or(Some(Shortcut::Rename));
         }
         if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
             picked = picked.or(Some(Shortcut::Deselect));
@@ -1479,6 +1830,7 @@ fn handle_keys(
         i.events.retain(|event| {
             let action = match event {
                 egui::Event::Copy => Some(Shortcut::Copy),
+                egui::Event::Cut => Some(Shortcut::Cut),
                 egui::Event::Paste(_) => Some(Shortcut::Paste),
                 _ => None,
             };
@@ -1491,10 +1843,146 @@ fn handle_keys(
     match shortcut {
         Some(Shortcut::Duplicate) if structural && any => add_or_duplicate(tree, state, edit),
         Some(Shortcut::Copy) => copy_picked(tag, state),
+        Some(Shortcut::Cut) if structural => {
+            copy_picked(tag, state);
+            delete_picked(state, edit);
+        }
         Some(Shortcut::Paste) if structural => paste(tree, state, edit),
         Some(Shortcut::Delete) if structural => delete_picked(state, edit),
+        Some(Shortcut::Rename) if structural => rename_selected(tag, state),
         Some(Shortcut::Deselect) => state.clear_selection(),
         _ => {}
+    }
+}
+
+/// Rename the one task selected, in place.
+fn rename_selected(tag: &TagFile, state: &mut ObjectivesViewState) {
+    let Some(task) = state.selected.filter(|_| state.picked_tasks().len() == 1) else { return };
+    let name = obj::objective(tag, state.objective)
+        .and_then(|objective| objective.field("tasks")?.as_block()?.element(task))
+        .map(|element| string_id(&element, "name"))
+        .unwrap_or_default();
+    state.renaming = Some((state.objective, task, name, false));
+}
+
+/// What a task's right-click menu does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskAction {
+    InsertAbove,
+    InsertBelow,
+    AddChild,
+    Paste,
+    Cut,
+    Copy,
+    Duplicate,
+    Delete,
+    Rename,
+    ExpandAll,
+    CollapseAll,
+}
+
+/// A task's right-click menu, laid out as the Strings Editor's row menu:
+/// inserting and pasting, then cut, copy, duplicate and delete, then the
+/// task's own. It acts on the selection, which the right-click joined.
+fn task_menu(ui: &mut Ui, state: &mut ObjectivesViewState, structural: bool, any_parents: bool) {
+    let count = state.picked_tasks().len();
+    let one = count == 1;
+    let mut pick = |action: TaskAction, ui: &mut Ui| {
+        state.task_action = Some(action);
+        ui.close();
+    };
+    if icon_text_button(ui, ButtonIcon::InsertRow, "Insert Task Above", structural && one).clicked() {
+        pick(TaskAction::InsertAbove, ui);
+    }
+    if icon_text_button(ui, ButtonIcon::InsertRowBelow, "Insert Task Below", structural && one).clicked() {
+        pick(TaskAction::InsertBelow, ui);
+    }
+    if icon_text_button(ui, ButtonIcon::Add, "Add Child Task", structural && one).clicked() {
+        pick(TaskAction::AddChild, ui);
+    }
+    let copied = state.clipboard.as_ref().map_or(0, |copies| copies.0.len());
+    let paste_label = match copied {
+        0 | 1 => "Paste".to_owned(),
+        n => format!("Paste {n} Tasks"),
+    };
+    if shortcut_menu_button(ui, &paste_label, Some(ButtonIcon::Paste), egui::Modifiers::COMMAND, egui::Key::V, structural && copied > 0)
+        .on_disabled_hover_text(if structural { "Copy tasks first." } else { "This tag is read-only." })
+        .on_hover_text("Below the selected task")
+        .clicked()
+    {
+        pick(TaskAction::Paste, ui);
+    }
+    ui.separator();
+    if shortcut_menu_button(ui, "Cut", Some(ButtonIcon::Cut), egui::Modifiers::COMMAND, egui::Key::X, structural && count > 0).clicked() {
+        pick(TaskAction::Cut, ui);
+    }
+    if shortcut_menu_button(ui, "Copy", Some(ButtonIcon::Copy), egui::Modifiers::COMMAND, egui::Key::C, count > 0).clicked() {
+        pick(TaskAction::Copy, ui);
+    }
+    if shortcut_menu_button(ui, "Duplicate", Some(ButtonIcon::Duplicate), egui::Modifiers::COMMAND, egui::Key::D, structural && count > 0)
+        .clicked()
+    {
+        pick(TaskAction::Duplicate, ui);
+    }
+    if shortcut_menu_button(ui, "Delete", Some(ButtonIcon::Garbage), egui::Modifiers::NONE, egui::Key::Delete, structural && count > 0)
+        .on_hover_text("And every task under it")
+        .clicked()
+    {
+        pick(TaskAction::Delete, ui);
+    }
+    ui.separator();
+    if shortcut_menu_button(ui, "Rename", Some(ButtonIcon::Rename), egui::Modifiers::NONE, egui::Key::F2, structural && one).clicked() {
+        pick(TaskAction::Rename, ui);
+    }
+    if any_parents {
+        ui.separator();
+        if ui.button("Expand All").clicked() {
+            pick(TaskAction::ExpandAll, ui);
+        }
+        if ui.button("Collapse All").clicked() {
+            pick(TaskAction::CollapseAll, ui);
+        }
+    }
+}
+
+/// Carry out what the task menu picked.
+fn apply_task_action(tag: &TagFile, tree: &TaskTree, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>) {
+    let Some(action) = state.task_action.take() else { return };
+    let o = state.objective;
+    // Where the one selected task sits: its parent's list, and its place in it.
+    let place = state.selected.map(|task| {
+        let parent = tree.node(task).and_then(|node| node.parent);
+        let at = tree.children(parent).iter().position(|&sibling| sibling == task).unwrap_or(0);
+        (task, parent, at)
+    });
+    match action {
+        TaskAction::InsertAbove | TaskAction::InsertBelow => {
+            if let Some((_, parent, at)) = place {
+                let at = if action == TaskAction::InsertBelow { at + 1 } else { at };
+                queue(edit, o, ObjectiveEdit::AddTask { parent, at });
+                state.select_only(tree.len());
+            }
+        }
+        TaskAction::AddChild => {
+            if let Some((task, ..)) = place {
+                queue(edit, o, ObjectiveEdit::AddTask { parent: Some(task), at: usize::MAX });
+                state.collapsed.remove(&task);
+                state.select_only(tree.len());
+            }
+        }
+        TaskAction::Paste => paste(tree, state, edit),
+        TaskAction::Cut => {
+            copy_picked(tag, state);
+            delete_picked(state, edit);
+        }
+        TaskAction::Copy => copy_picked(tag, state),
+        TaskAction::Duplicate => add_or_duplicate(tree, state, edit),
+        TaskAction::Delete => delete_picked(state, edit),
+        TaskAction::Rename => rename_selected(tag, state),
+        TaskAction::ExpandAll => state.collapsed.clear(),
+        TaskAction::CollapseAll => {
+            state.collapsed = (0..tree.len()).filter(|&task| !tree.children(Some(task)).is_empty()).collect();
+        }
     }
 }
 
@@ -1506,15 +1994,18 @@ const COLUMNS: [(&str, f32, &str); COLUMN_COUNT] = [
     ("Excl", 34.0, "Exclusive: the filter takes only the actors it names"),
     ("Filter", 130.0, "Which actors the task takes"),
     ("Attitude", 110.0, "How the task's actors behave (Style in Halo 3 and ODST)"),
-    ("Min", 44.0, "Capacity: the fewest actors the task wants"),
-    ("Max", 44.0, "Capacity: the most actors the task takes"),
-    ("Bodies", 48.0, "Max body count"),
-    ("Life", 44.0, "Lifetime count"),
-    ("Min Str", 52.0, "The task becomes inactive when its actors' strength falls below this"),
-    ("Kungfu", 52.0, "Kungfu count"),
-    ("#fps", 40.0, "Firing points in the task's areas"),
+    ("Min", NUMBER_WIDTH, "Capacity: the fewest actors the task wants"),
+    ("Max", NUMBER_WIDTH, "Capacity: the most actors the task takes"),
+    ("Bodies", NUMBER_WIDTH, "Max body count"),
+    ("Life", NUMBER_WIDTH, "Lifetime count"),
+    ("Min Str", NUMBER_WIDTH, "The task becomes inactive when its actors' strength falls below this"),
+    ("Kungfu", NUMBER_WIDTH, "Kungfu count"),
+    ("#fps", 52.0, "Firing points in the task's areas"),
 ];
 const COLUMN_COUNT: usize = 13;
+/// Every number column's width, Min through Kungfu: one size, so their
+/// boxes match.
+const NUMBER_WIDTH: f32 = 48.0;
 const TASK_COLUMN: usize = 0;
 const FLAGS_COLUMN: usize = 1;
 const CONDITIONS_COLUMN: usize = 2;
@@ -1530,6 +2021,9 @@ const KUNGFU_COLUMN: usize = 11;
 const FIRING_POINTS_COLUMN: usize = 12;
 /// The space between two columns.
 const COLUMN_GAP: f32 = 6.0;
+/// The columns the page's header resizes, and how narrow and wide each goes.
+const RESIZABLE_COLUMNS: [usize; 2] = [TASK_COLUMN, CONDITIONS_COLUMN];
+const RESIZABLE_LIMITS: [(f32, f32); 2] = [(140.0, 600.0), (120.0, 900.0)];
 /// How far either side of a gap between two blocks the pointer can be to
 /// click it.
 const TIE_HOTSPOT: f32 = 5.0;
@@ -1563,6 +2057,18 @@ impl ColumnLayout {
     /// Every column at its full width, as the page's tab shows them.
     fn full(kungfu: bool) -> Self {
         ColumnLayout { widths: COLUMNS.map(|(_, width, _)| width), kungfu }
+    }
+
+    /// The page's: full widths, the Task and Conditions columns as wide as
+    /// they were dragged to.
+    fn sized(kungfu: bool, widths: [Option<f32>; 2]) -> Self {
+        let mut layout = Self::full(kungfu);
+        for (column, width) in RESIZABLE_COLUMNS.into_iter().zip(widths) {
+            if let Some(width) = width {
+                layout.widths[column] = width;
+            }
+        }
+        layout
     }
 
     /// The floating window's: narrower names and dropdowns, and Conditions
@@ -1624,28 +2130,60 @@ fn cell_ui(ui: &mut Ui, rect: egui::Rect) -> Ui {
     cell
 }
 
-fn draw_header_row(ui: &mut Ui, columns: &ColumnLayout) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(columns.row_width(), ROW_HEIGHT), Sense::hover());
-    for (column, cell) in columns.rects(rect).into_iter().enumerate() {
+/// `cell` laid out from its middle: a lone count, centred under its header.
+fn centered(mut cell: Ui) -> Ui {
+    let rect = cell.max_rect();
+    cell.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)))
+}
+
+/// The table's header, styled as the Strings Editor's: on its own band,
+/// ruled underneath, with dividers to drag after the Task and Conditions
+/// columns when `widths` is given (the page; the floating window fits its
+/// columns to the room).
+fn draw_header_row(ui: &mut Ui, columns: &ColumnLayout, widths: Option<&mut [Option<f32>; 2]>) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(columns.row_width(), TABLE_HEADER_HEIGHT), Sense::hover());
+    let band = rect.with_max_x(rect.right().max(ui.clip_rect().right()));
+    ui.painter().add(table_header_background(band));
+    let cells = columns.rects(rect);
+    for (column, cell) in cells.into_iter().enumerate() {
         let Some(cell) = cell else { continue };
-        // Left-aligned, as each cell's contents are; the task column's
-        // header over the names, past the priority blocks.
+        // Aligned as each column's contents are (left, but the centred
+        // flags, Excl box and numbers); the task column's header over the names,
+        // past the priority blocks.
         let (name, _, tip) = COLUMNS[column];
         let mut cell = cell_ui(ui, cell);
-        if column == TASK_COLUMN {
-            cell.add_space(BAR_STEP + 18.0);
+        if matches!(column, FLAGS_COLUMN | EXCLUSIVE_COLUMN | MIN_COLUMN..=FIRING_POINTS_COLUMN) {
+            cell = centered(cell);
         }
-        cell.add(egui::Label::new(RichText::new(name).strong()).selectable(false).sense(Sense::hover()))
+        if column == TASK_COLUMN {
+            cell.add_space(BAR_STEP + DISCLOSURE_WIDTH + cell.spacing().item_spacing.x);
+        }
+        cell.add(egui::Label::new(RichText::new(name).font(table_header_font(&cell)).strong()).selectable(false).sense(Sense::hover()))
             .on_hover_text(tip);
+    }
+    paint_table_header_rule(ui, band);
+    let Some(widths) = widths else { return };
+    for (slot, column) in RESIZABLE_COLUMNS.into_iter().enumerate() {
+        let Some(cell) = cells[column] else { continue };
+        let x = cell.right() + COLUMN_GAP * 0.5;
+        let id = ui.make_persistent_id(("objective_column_resize", column));
+        let response = table_header_resize_divider(ui, rect, x, id);
+        if response.double_clicked() {
+            widths[slot] = None;
+        } else if response.dragged() {
+            let (least, most) = RESIZABLE_LIMITS[slot];
+            widths[slot] = Some((cell.width() + response.drag_delta().x).clamp(least, most));
+        }
+        response.on_hover_text("Drag to resize the column; double-click for its usual width");
     }
 }
 
 /// Each task row in a box of its own, as Sapien draws them, in Baboon's
 /// look: a faint rounded panel with a thin border, from just right of the
 /// task's own priority block (so a child's box sits indented under its
-/// parent's) to the row's end. Its flags colour it: a gate's box is
-/// darker, a disabled task's red, and a task that latches on has a green
-/// border (a disabled latching task shows both). Selected and hovered rows
+/// parent's) to the row's end. Every other row is banded, and its flags
+/// colour it: a disabled task's red, and a task that latches on a faint green
+/// laid over its band (over the red, for a disabled one). Selected and hovered rows
 /// tint it over that colour, so the flags still show through.
 fn paint_row_box(ui: &Ui, rect: egui::Rect, depth: usize, look: RowLook) {
     let left = rect.left() + depth as f32 * BAR_STEP + BAR_WIDTH + 1.0;
@@ -1653,11 +2191,15 @@ fn paint_row_box(ui: &Ui, rect: egui::Rect, depth: usize, look: RowLook) {
     let visuals = ui.visuals();
     let base = if look.disabled {
         crate::app::ui_kit::invalid_value_fill()
-    } else if look.gate {
-        crate::app::ui_kit::objective_gate_fill()
+    } else if look.banded {
+        // The card's own colour, as a striped table's other rows are.
+        foundation_group_bg()
     } else {
         visuals.faint_bg_color
     };
+    // Latching on: a faint green over the row's own band, so the bands
+    // still show.
+    let latch = look.latch_on.then(|| crate::app::ui_kit::port_good_edge().gamma_multiply(LATCH_TINT));
     let tint = if look.selected {
         Some(visuals.selection.bg_fill.gamma_multiply(0.35))
     } else if look.hovered {
@@ -1665,19 +2207,26 @@ fn paint_row_box(ui: &Ui, rect: egui::Rect, depth: usize, look: RowLook) {
     } else {
         None
     };
-    let stroke = if look.latch_on {
-        egui::Stroke::new(LATCH_BORDER, crate::app::ui_kit::port_good_edge())
-    } else if look.selected {
+    let stroke = if look.selected {
         egui::Stroke::new(1.0, visuals.selection.bg_fill.gamma_multiply(0.8))
     } else {
         visuals.widgets.noninteractive.bg_stroke
     };
     let painter = ui.painter();
-    painter.rect_filled(boxed, 3.0, base);
-    if let Some(tint) = tint {
-        painter.rect_filled(boxed, 3.0, tint);
+    painter.rect_filled(boxed, 0.0, base);
+    if let Some(latch) = latch {
+        painter.rect_filled(boxed, 0.0, latch);
     }
-    painter.rect_stroke(boxed, 3.0, stroke, egui::StrokeKind::Inside);
+    if let Some(tint) = tint {
+        painter.rect_filled(boxed, 0.0, tint);
+    }
+    // Rows meet edge to edge, a line under each; a selected row is
+    // outlined all round.
+    if look.selected {
+        painter.rect_stroke(boxed, 0.0, stroke, egui::StrokeKind::Inside);
+    } else {
+        painter.hline(boxed.x_range(), boxed.bottom() - 0.5, stroke);
+    }
 }
 
 /// How a task's row box looks: its flags, and whether it is selected or
@@ -1686,13 +2235,14 @@ fn paint_row_box(ui: &Ui, rect: egui::Rect, depth: usize, look: RowLook) {
 struct RowLook {
     selected: bool,
     hovered: bool,
-    gate: bool,
     latch_on: bool,
     disabled: bool,
+    /// Every other row as drawn: the table's bands.
+    banded: bool,
 }
 
-/// A latching-on task's green border.
-const LATCH_BORDER: f32 = 2.0;
+/// How strongly a latching-on task's row is tinted green.
+const LATCH_TINT: f32 = 0.16;
 
 
 #[derive(Clone, Copy)]
@@ -1709,6 +2259,8 @@ struct RowContext<'a> {
     columns: ColumnLayout,
     /// Drawn in the 3D view's floating window: narrower dropdowns.
     compact: bool,
+    /// Drawn as the other band of its run of rows.
+    banded: bool,
 }
 
 fn draw_task_row(
@@ -1735,11 +2287,13 @@ fn draw_task_row(
     let look = RowLook {
         selected,
         hovered: row_response.hovered() && !row_response.dragged(),
-        gate: flag(task, "flags", "gate"),
         latch_on: flag(task, "flags", "latch ON"),
         disabled,
+        banded: row.banded,
     };
-    paint_row_box(ui, rect, depth, look);
+    // Out to where the header's band ends, past the last column.
+    let band = rect.with_max_x(rect.right().max(ui.clip_rect().right()));
+    paint_row_box(ui, band, depth, look);
     let cells = columns.rects(rect);
     let task_cell = cells[TASK_COLUMN].expect("the task column always shows");
     state.rows_bottom = state.rows_bottom.max(rect.bottom());
@@ -1818,6 +2372,11 @@ fn draw_task_row(
             }
         }
     }
+    if row_response.secondary_clicked() && !state.is_picked(t) {
+        state.select_only(t);
+    }
+    let any_parents = row.visible.rows.iter().any(|&(task, _)| !tree.children(Some(task)).is_empty());
+    crate::app::ui_kit::context_menu(&row_response, |ui| task_menu(ui, state, structural, any_parents));
     let priority = tree.node(t).map_or(0, |n| n.priority);
     let (level, levels) = tree.priority_level(t).unwrap_or((0, 1));
     // No tooltip on the row itself: it would cover the rows below while the
@@ -1828,24 +2387,31 @@ fn draw_task_row(
     {
         let mut cell = cell_ui(ui, task_cell);
         cell.add_space((depth + 1) as f32 * BAR_STEP);
+        // The left pane's small chevron, in a column every row keeps.
+        let (disclosure, toggle) = cell.allocate_exact_size(
+            egui::vec2(DISCLOSURE_WIDTH, CONTROL_HEIGHT),
+            if has_children { Sense::click() } else { Sense::hover() },
+        );
         if has_children {
             let open = !state.collapsed.contains(&t);
-            if cell.small_button(if open { "-" } else { "+" }).on_hover_text("Show or hide its children").clicked() {
+            crate::app::ui_kit::button_icons::paint_disclosure_chevron(&cell, disclosure.center(), if open { 1.0 } else { 0.0 });
+            if toggle.on_hover_text("Show or hide its children").clicked() {
                 if open {
                     state.collapsed.insert(t);
                 } else {
                     state.collapsed.remove(&t);
                 }
             }
-        } else {
-            cell.add_space(18.0);
         }
-        cell.add(
-            egui::Label::new(RichText::new(priority.to_string()).color(subtle_dark()).small())
-                .selectable(false)
-                .sense(Sense::hover()),
-        )
-        .on_hover_text(priority_tip);
+        // The priority in a column as wide as three digits, right-aligned,
+        // so 99 and 100 end in one place and the names after them line up.
+        let font = egui::TextStyle::Small.resolve(cell.style());
+        let digits = cell.fonts_mut(|fonts| fonts.layout_no_wrap("000".to_owned(), font.clone(), subtle_dark()).size().x);
+        let (number, number_hover) = cell.allocate_exact_size(egui::vec2(digits, CONTROL_HEIGHT), Sense::hover());
+        cell.painter().text(number.right_center(), egui::Align2::RIGHT_CENTER, priority.to_string(), font, subtle_dark());
+        number_hover.on_hover_text(priority_tip);
+        // Twice the usual gap before the name.
+        cell.add_space(cell.spacing().item_spacing.x);
         if renaming {
             rename_box(&mut cell, task, &task_path, state, edit);
         } else {
@@ -1860,7 +2426,7 @@ fn draw_task_row(
     // Flags.
     if let Some(r) = cells[FLAGS_COLUMN] {
         let (marks, tips) = flag_markers(task);
-        let mut cell = cell_ui(ui, r);
+        let mut cell = centered(cell_ui(ui, r));
         let flags = cell.add(egui::Label::new(RichText::new(marks).color(subtle_dark())).selectable(false).sense(Sense::hover()));
         if !tips.is_empty() {
             flags.on_hover_text(tips);
@@ -1884,7 +2450,11 @@ fn draw_task_row(
 
     // Exclusive (a filter flag), then the filter.
     if let Some(r) = cells[EXCLUSIVE_COLUMN] {
-        let mut cell = cell_ui(ui, r);
+        // A cell the box's own width, in the column's middle.
+        let boxed = egui::Rect::from_center_size(r.center(), egui::vec2(ui.spacing().icon_width, r.height()));
+        let mut cell = cell_ui(ui, boxed);
+        // Cut to the column, not the box: its edges and hover reach past it.
+        cell.set_clip_rect(r.intersect(ui.clip_rect()));
         let exclusive = flag(task, "filter flags", "exclusive");
         let mut checked = exclusive;
         if cell
@@ -1948,12 +2518,12 @@ fn draw_task_row(
         short_cell(&mut cell_ui(ui, r), task, &task_path, "Kungfu count", r.width(), edit);
     }
     if let Some(r) = cells[FIRING_POINTS_COLUMN] {
-        cell_ui(ui, r)
+        centered(cell_ui(ui, r))
             .add(egui::Label::new(firing_point_count(root, task).to_string()).selectable(false).sense(Sense::hover()))
             .on_hover_text("Firing points in the task's areas");
     }
 
-    paint_priority_blocks(ui, rect, row, edit, &mut state.hint_next);
+    paint_priority_blocks(ui, rect, row, edit, &mut state.seams);
     if structural {
         handle_drop(ui, rect, tree, objective, t, depth, state, edit);
     }
@@ -1971,10 +2541,10 @@ fn paint_priority_blocks(
     ui: &Ui,
     rect: egui::Rect,
     row: RowContext<'_>,
-    edit: &mut FieldEditContext<'_>,
-    hint: &mut Option<&'static str>,
+    edit: &FieldEditContext<'_>,
+    seams: &mut Vec<TieSeam>,
 ) {
-    let RowContext { tree, visible, index, objective, task, depth, .. } = row;
+    let RowContext { tree, visible, index, task, depth, .. } = row;
     // The row's ancestors, top first, then the row itself.
     let mut chain = vec![task];
     let mut at = tree.node(task).and_then(|n| n.parent);
@@ -2008,31 +2578,49 @@ fn paint_priority_blocks(
             continue;
         }
         let Some((_, tied)) = tree.tie_below(owner) else { continue };
-        let seam = rect.bottom() + gap / 2.0;
+        seams.push(TieSeam { owner, tied, left, seam: rect.bottom() + gap / 2.0, gap, color });
+    }
+}
+
+/// A gap between two sibling tasks' priority blocks: a click splits their
+/// shared block there, or joins their two blocks into one.
+#[derive(Clone, Copy, Debug)]
+struct TieSeam {
+    owner: usize,
+    tied: bool,
+    left: f32,
+    seam: f32,
+    gap: f32,
+    color: egui::Color32,
+}
+
+/// The gaps between priority blocks, over the rows on either side of them.
+fn draw_tie_seams(ui: &Ui, objective: usize, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>) {
+    // Not while a task is being dragged: the gap is then a drop target.
+    if egui::DragAndDrop::has_any_payload(ui.ctx()) {
+        state.seams.clear();
+        return;
+    }
+    for TieSeam { owner, tied, left, seam, gap, color } in std::mem::take(&mut state.seams) {
         let hotspot = egui::Rect::from_min_max(
             egui::pos2(left - 2.0, seam - TIE_HOTSPOT),
             egui::pos2(left + BAR_WIDTH + 2.0, seam + TIE_HOTSPOT),
         );
         let id = edit.widget_id(("objective_tie", objective, owner));
-        // Not while a task is being dragged: the gap is then a drop target.
-        if egui::DragAndDrop::has_any_payload(ui.ctx()) {
-            continue;
-        }
-        // Explained on the hint line, not in a tooltip, which would sit
-        // over the very gap it is about.
+        // Explained in the footer, not in a tooltip, which would sit over
+        // the very gap it is about.
         let response = ui.interact(hotspot, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         if response.hovered() {
-            *hint = Some(if tied {
+            state.hint_next = Some(if tied {
                 "Click the gap to give these two tasks separate priorities (split their block)"
             } else {
                 "Click the gap to give these two tasks the same priority (join their blocks)"
             });
             // What a click would do: a gap cut through a shared block, or
-            // the two blocks bridged into one.
-            let preview = egui::Rect::from_min_max(
-                egui::pos2(left, seam - gap / 2.0 - 1.0),
-                egui::pos2(left + BAR_WIDTH, seam + gap / 2.0 + 1.0),
-            );
+            // the two blocks bridged into one. Rows touch, so the preview
+            // has a height of its own.
+            let half = (gap / 2.0).max(3.0);
+            let preview = egui::Rect::from_min_max(egui::pos2(left, seam - half), egui::pos2(left + BAR_WIDTH, seam + half));
             if tied {
                 ui.painter().rect_filled(preview.shrink2(egui::vec2(0.0, 1.0)), 0.0, ui.visuals().panel_fill);
             } else {
@@ -2173,6 +2761,12 @@ fn enum_cell(
         return;
     }
     let mut next = current;
+    // The number boxes' translucent fill, so the row's band and tint show
+    // through as they do beside it.
+    let widgets = &mut ui.visuals_mut().widgets;
+    for look in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+        look.bg_fill = look.weak_bg_fill;
+    }
     let combo = crate::app::ui_kit::ValueComboBox::from_id_salt((edit.tag_key, salt)).selected_text(shown).width(width);
     // A narrowed dropdown cuts its value short; its list keeps room for the
     // options' names.
@@ -2289,8 +2883,6 @@ fn draw_selected_task(
     state: &mut ObjectivesViewState,
     edit: &mut FieldEditContext<'_>,
 ) {
-    let name = string_id(task, "name");
-    ui.label(RichText::new(format!("Task: {name}")).strong());
     let stored = script_state(task);
     let stored_source = stored.as_ref().map_or(String::new(), |(source, _)| source.clone());
     // The draft lives only while the editor is out; otherwise the box
@@ -3179,6 +3771,86 @@ mod tests {
         assert_eq!(edits(&ctx_ops(&mut state)), vec![ObjectiveEdit::AddTask { parent: None, at: usize::MAX }]);
         state.select_only(1);
         assert_eq!(edits(&ctx_ops(&mut state)), vec![ObjectiveEdit::DuplicateTasks { tasks: vec![1] }]);
+    }
+
+    /// A right-click outside the selection selects that task alone; inside
+    /// it, the selection stays for the menu to act on.
+    #[test]
+    fn a_right_click_picks_what_the_task_menu_acts_on() {
+        let Some(tag) = m10() else { return };
+        let mut state = page_on_airsupport_cov();
+        run(&tag, &mut state, vec![Vec::new(); 2]);
+        let right_click = |at| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)], Vec::new()]
+        };
+        let at = rects(&state, 2).1.center();
+        run(&tag, &mut state, click(at));
+        let at = rects(&state, 3).1.center();
+        run_held(&tag, &mut state, click(at), egui::Modifiers::COMMAND);
+        let at = rects(&state, 2).1.center();
+        run(&tag, &mut state, right_click(at));
+        assert_eq!(state.picked_tasks(), vec![2, 3], "inside the selection");
+        let at = rects(&state, 1).1.center();
+        run(&tag, &mut state, right_click(at));
+        assert_eq!(state.picked_tasks(), vec![1], "outside it");
+    }
+
+    /// What the task menu's own entries do: insert beside the task, add a
+    /// child under it, cut, and rename (F2 too).
+    #[test]
+    fn the_task_menu_inserts_adds_cuts_and_renames() {
+        let Some(tag) = m10() else { return };
+        let tree = obj::read_task_tree(obj::objective(&tag, 2).unwrap()).unwrap();
+        let task = 2;
+        let parent = tree.node(task).unwrap().parent;
+        let at = tree.children(parent).iter().position(|&sibling| sibling == task).unwrap();
+        let apply = |state: &mut ObjectivesViewState, action| {
+            let mut ops = Vec::new();
+            with_test_edit_context(|edit| {
+                edit.structure_locked = false;
+                state.task_action = Some(action);
+                apply_task_action(&tag, &tree, state, edit);
+                ops = edit.ops.objective_ops.clone();
+            });
+            edits(&ops)
+        };
+        let mut state = page_on_airsupport_cov();
+        state.select_only(task);
+        assert_eq!(apply(&mut state, TaskAction::InsertAbove), vec![ObjectiveEdit::AddTask { parent, at }]);
+        assert_eq!(state.picked_tasks(), vec![tree.len()], "the new task is selected");
+        state.select_only(task);
+        assert_eq!(apply(&mut state, TaskAction::InsertBelow), vec![ObjectiveEdit::AddTask { parent, at: at + 1 }]);
+        state.select_only(task);
+        assert_eq!(
+            apply(&mut state, TaskAction::AddChild),
+            vec![ObjectiveEdit::AddTask { parent: Some(task), at: usize::MAX }]
+        );
+        state.select_only(task);
+        assert_eq!(apply(&mut state, TaskAction::Cut), vec![ObjectiveEdit::DeleteTasks { tasks: vec![task] }]);
+        assert_eq!(state.clipboard.as_ref().unwrap().0.len(), 1, "cut copies first");
+        state.select_only(task);
+        assert!(apply(&mut state, TaskAction::Rename).is_empty());
+        assert!(matches!(state.renaming, Some((2, 2, _, false))), "{:?}", state.renaming);
+
+        // F2 renames, and Ctrl+X cuts, from the keyboard.
+        let mut state = page_on_airsupport_cov();
+        run(&tag, &mut state, vec![Vec::new(); 2]);
+        let at = rects(&state, task).1.center();
+        run(&tag, &mut state, click(at));
+        run(&tag, &mut state, vec![vec![key(egui::Key::F2, egui::Modifiers::NONE)]]);
+        assert!(matches!(state.renaming, Some((2, 2, _, _))), "{:?}", state.renaming);
+        let mut state = page_on_airsupport_cov();
+        run(&tag, &mut state, vec![Vec::new(); 2]);
+        let at = rects(&state, task).1.center();
+        run(&tag, &mut state, click(at));
+        let ops = run(&tag, &mut state, vec![vec![egui::Event::Cut]]);
+        assert_eq!(edits(&ops), vec![ObjectiveEdit::DeleteTasks { tasks: vec![task] }]);
     }
 
     /// Ctrl+C copies the selection; Ctrl+V pastes it below the selected

@@ -782,6 +782,8 @@ pub(in crate::app) struct EditOutputs {
     pub(in crate::app) open_request: Option<OpenTagRequest>,
     /// The String Editor's About was pressed.
     pub(in crate::app) string_list_help_requested: bool,
+    /// The AI Objectives page's About was pressed.
+    pub(in crate::app) objectives_help_requested: bool,
     /// A string-list row copy or paste, which the pane turns into a command
     /// against its document after the draw.
     pub(in crate::app) string_row_request: Option<super::string_row_clipboard::RowRequest>,

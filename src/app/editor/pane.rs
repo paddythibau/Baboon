@@ -730,6 +730,9 @@ pub(in crate::app) fn draw_tag_body(
         if !own_pane {
             edit_context.shader_grid_classic = shader_grid_classic;
         }
+        if edit_context.out.objectives_help_requested {
+            cx.send(crate::app::help::HelpCommand::ShowDocSection(crate::app::help::AI_OBJECTIVES_HELP_SECTION));
+        }
         if crate::app::editor::string_list::supports_group(entry.group_tag) {
             if edit_context.out.string_list_help_requested {
                 cx.send(crate::app::help::HelpCommand::ShowDocSection(crate::app::help::STRING_EDITOR_HELP_SECTION));
@@ -816,6 +819,7 @@ pub(in crate::app) fn draw_tag_body(
         open_request,
         // Read off the context above, while the document was at hand.
         string_list_help_requested: _,
+        objectives_help_requested: _,
         string_row_request: _,
         labelled_steps,
         labelled_steps_elsewhere,
