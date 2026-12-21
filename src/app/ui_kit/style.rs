@@ -241,10 +241,11 @@ fn build_foundation_visuals() -> egui::Visuals {
         egui::Visuals::light()
     };
     visuals.override_text_color = Some(c(T::Text));
-    // egui 0.29's: a hovered or pressed widget grows a point on each side,
-    // and a slider's handle is round.
-    visuals.widgets.hovered.expansion = 1.0;
-    visuals.widgets.active.expansion = 1.0;
+    // A hovered or pressed widget keeps its size: grown a point on each
+    // side, its edge was cut wherever it sat against a clip (a row, a
+    // scroll area, a panel). A slider's handle is round, as in egui 0.29.
+    visuals.widgets.hovered.expansion = 0.0;
+    visuals.widgets.active.expansion = 0.0;
     visuals.handle_shape = egui::style::HandleShape::Circle;
     visuals.panel_fill = c(T::Background);
     visuals.window_fill = c(T::Background);
@@ -1711,7 +1712,6 @@ mod tests {
         assert_ne!(egui_default.animation_time, 1.0 / 12.0);
         assert_ne!(egui_default.spacing.scroll.fade.strength, 0.0);
         assert_ne!(egui_default.interaction.resize_grab_radius_side, 5.0);
-        assert_ne!(egui::Visuals::light().widgets.hovered.expansion, 1.0);
 
         let style = foundation_style();
         assert_eq!(style.animation_time, 1.0 / 12.0);
@@ -1720,8 +1720,9 @@ mod tests {
         // Set the same in either theme; the theme is a global other tests read,
         // so it is left as it is.
         let visuals = foundation_visuals();
-        assert_eq!(visuals.widgets.hovered.expansion, 1.0);
-        assert_eq!(visuals.widgets.active.expansion, 1.0);
+        // Not egui 0.29's: hovered and pressed widgets keep their size.
+        assert_eq!(visuals.widgets.hovered.expansion, 0.0);
+        assert_eq!(visuals.widgets.active.expansion, 0.0);
         assert!(matches!(visuals.handle_shape, egui::style::HandleShape::Circle));
     }
 
