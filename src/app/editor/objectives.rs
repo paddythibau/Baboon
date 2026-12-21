@@ -194,6 +194,9 @@ pub(in crate::app) struct ObjectivesViewState {
     can_scroll: (bool, bool),
     /// How far the task table scrolls, top to bottom.
     scroll_room: f32,
+    /// How far across the task table was scrolled last frame, which the
+    /// header above it follows.
+    scroll_across: f32,
     /// What a task's right-click menu picked, done once the rows are drawn.
     task_action: Option<TaskAction>,
     /// Drawn this frame in the 3D view's floating window rather than the
@@ -1538,7 +1541,7 @@ fn draw_task_table(
         // The header stays above the rows as they scroll down, and moves
         // across with them, by where the rows were scrolled to last frame.
         let salt = ("objective_tasks", o, compact);
-        let scrolled = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(salt)).map_or(0.0, |s| s.clamped_offset().x);
+        let scrolled = state.scroll_across;
         let (band, _) = ui.allocate_exact_size(egui::vec2(size.x, TABLE_HEADER_HEIGHT), Sense::hover());
         let mut header = ui.new_child(
             egui::UiBuilder::new()
@@ -1596,6 +1599,7 @@ fn draw_task_table(
     let offset = scrolled.state.clamped_offset().y;
     state.can_scroll = (offset > 0.5, offset < room - 0.5);
     state.scroll_room = room;
+    state.scroll_across = scrolled.state.clamped_offset().x;
     // A click on the table below the rows selects nothing, so Add makes a
     // new task rather than copies.
     let rows_bottom = state.rows_bottom;
@@ -3045,6 +3049,51 @@ mod tests {
             pending = edit.ops.pending.iter().map(|p| (p.path.clone(), p.input.clone())).collect();
         });
         (ops, pending)
+    }
+
+    /// Scrolled across, the header moves with the rows, so each column's
+    /// title stays over its column.
+    #[test]
+    fn the_header_scrolls_across_with_the_rows() {
+        let Some(tag) = m10() else { return };
+        let mut state = page_on_airsupport_cov();
+        let ctx = egui::Context::default();
+        let wheel = |at: egui::Pos2| vec![egui::Event::PointerMoved(at), egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-200.0, 0.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        }];
+        let mut header_x = Vec::new();
+        with_test_edit_context(|edit| {
+            edit.group_tag = SCENARIO_GROUP;
+            edit.game = Some(GameId::HaloReach);
+            let mut table = None;
+            // Long enough for the wheel's smooth scroll to settle.
+            for frame in 0..60 {
+                let events = match table { Some(at) if frame == 3 => wheel(at), _ => Vec::new() };
+                let input = egui::RawInput {
+                    // Narrow, so the table is wider than its room.
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+                    time: Some(frame as f64 / 60.0),
+                    events,
+                    ..Default::default()
+                };
+                let output = crate::app::run_ui_test(&ctx, input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| draw_objectives_page(ui, &tag, &mut state, edit));
+                });
+                let texts = crate::app::painted_texts(&output);
+                // The Conditions title, in view at the table's left.
+                let conditions = texts.iter().find(|(text, _)| text == "Conditions").map(|(_, rect)| *rect);
+                header_x.push(conditions.map(|rect| rect.left()));
+                // Wheel over the rows below it.
+                table = conditions.map(|rect| rect.center() + egui::vec2(0.0, 60.0));
+            }
+        });
+        assert!(state.scroll_across > 0.0, "the table never scrolled across");
+        let (before, after) = (header_x[2].unwrap(), header_x[59].unwrap_or(f32::NEG_INFINITY));
+        assert!((before - after - state.scroll_across).abs() < 1.0, "header {before} -> {after}, rows scrolled {}", state.scroll_across);
     }
 
     fn page_on_airsupport_cov() -> ObjectivesViewState {
