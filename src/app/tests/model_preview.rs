@@ -355,9 +355,18 @@ fn dragging_the_model_setup_edge_sets_and_saves_its_width() {
     let widened = h.app.model.prefs.model_setup_width;
     assert!((widened - (DEFAULT_MODEL_SETUP_WIDTH + 100.0)).abs() < 1.0, "{widened}");
     assert!((setup_title(&h).left() - (title.left() - 100.0)).abs() < 1.0);
-    // Far to the right: no narrower than its least.
+    // A little past its least: no narrower than that.
+    let edge = egui::pos2(setup_title(&h).left() - 47.0, edge.y);
+    let past = h.app.model.prefs.model_setup_width - MIN_MODEL_SETUP_WIDTH + 20.0;
+    h.drag(edge, egui::vec2(past, 0.0));
+    assert_eq!(h.app.model.prefs.model_setup_width, MIN_MODEL_SETUP_WIDTH);
+    // Far to the right, to almost nothing: it folds, and opens at its least.
     let edge = egui::pos2(setup_title(&h).left() - 47.0, edge.y);
     h.drag(edge, egui::vec2(2_000.0, 0.0));
+    h.idle(30);
+    assert!(!h.painted.iter().any(|text| text == "Permutations"), "folded: {:?}", h.painted);
+    h.click_rail("Show the sidebar");
+    h.idle(30);
     assert_eq!(h.app.model.prefs.model_setup_width, MIN_MODEL_SETUP_WIDTH);
     // Far to the left: the viewport keeps its least width.
     let edge = egui::pos2(setup_title(&h).left() - 47.0, edge.y);

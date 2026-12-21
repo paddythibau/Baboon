@@ -92,7 +92,8 @@ fn a_setup_tab_drags_to_a_left_side_and_back() {
     // Its strip's own top button, level with its card's title: both sides'
     // have the same name.
     h.click_at(egui::pos2(tab(&h, "Materials").x, materials.center().y - 2.0));
-    h.idle(4);
+    // Once it has slid shut.
+    h.idle(30);
     assert!(folded(&h, Side::Left) && !folded(&h, Side::Right));
     assert!(!editing(&h), "put away with its side");
     h.click_rail("Materials");

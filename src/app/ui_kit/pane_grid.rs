@@ -93,6 +93,9 @@ struct Column {
     /// ([`ColumnSpec::fold_below`]).
     folded: Option<bool>,
     panes: Vec<Pane>,
+    /// How far open it is while it slides open or closed (0 folded, 1
+    /// open); `None` once it has settled.
+    sliding: Option<f32>,
 }
 
 /// Where the user put the page's tabs.
@@ -138,6 +141,9 @@ pub(in crate::app) struct ColumnLayout {
     pub(in crate::app) handle: Rect,
     pub(in crate::app) folded: bool,
     pub(in crate::app) panes: Vec<PaneLayout>,
+    /// Sliding open or closed: its width when open, which its tabs are
+    /// drawn at, cut to the room it has.
+    sliding: Option<f32>,
 }
 
 /// Where the picture and the panes go.
@@ -168,7 +174,7 @@ impl GridLayout {
 impl GridState {
     /// Every tab at home, the columns `widths` (`[left, right]`) wide.
     pub(in crate::app) fn new(widths: [f32; 2]) -> Self {
-        Self { columns: widths.map(|width| Column { width, folded: None, panes: Vec::new() }) }
+        Self { columns: widths.map(|width| Column { width, folded: None, panes: Vec::new(), sliding: None }) }
     }
 
     /// Whether `side` is asked to fold on a page `page_width` wide.
@@ -307,6 +313,7 @@ impl GridState {
                     })
                     .filter(|pane| !pane.tabs.is_empty())
                     .collect(),
+                sliding: None,
             }),
         }
     }
@@ -360,12 +367,16 @@ impl GridState {
                 continue;
             }
             panes[0].fold_button = true;
-            let folded = self.folded(spec, side, page_width);
-            let (width, limits) = if folded {
-                (TAB_RAIL_WIDTH, SidebarLimits { min: TAB_RAIL_WIDTH, max: TAB_RAIL_WIDTH, ..behaviour.limits })
-            } else {
-                let least = panes.iter().map(|pane| column.panes[pane.pane].on_top(&pane.tabs).least_width);
-                (least.fold(column.width, f32::max), behaviour.limits)
+            let least = panes.iter().map(|pane| column.panes[pane.pane].on_top(&pane.tabs).least_width);
+            let open = least.fold(column.width, f32::max);
+            // Sliding, it is drawn open, as wide as it has got to.
+            let folded = column.sliding.is_none() && self.folded(spec, side, page_width);
+            let (width, limits) = match column.sliding {
+                Some(openness) => {
+                    (TAB_RAIL_WIDTH + (open - TAB_RAIL_WIDTH) * openness, SidebarLimits { min: TAB_RAIL_WIDTH, ..behaviour.limits })
+                }
+                None if folded => (TAB_RAIL_WIDTH, SidebarLimits { min: TAB_RAIL_WIDTH, max: TAB_RAIL_WIDTH, ..behaviour.limits }),
+                None => (open, behaviour.limits),
             };
             let split = match side {
                 Side::Left => split_left_sidebar(main, width, limits),
@@ -383,7 +394,8 @@ impl GridState {
                 top += height + gap;
             }
             main = split.main;
-            columns[side as usize] = Some(ColumnLayout { rect: split.sidebar, handle: split.handle, folded, panes });
+            let sliding = column.sliding.map(|_| open);
+            columns[side as usize] = Some(ColumnLayout { rect: split.sidebar, handle: split.handle, folded, panes, sliding });
         }
         GridLayout { page_width, main, columns }
     }
@@ -434,11 +446,34 @@ impl GridState {
         let mut handles: Vec<(GridTab, Rect)> = Vec::new();
         for side in SIDES {
             let Some(column) = layout.column(side) else { continue };
-            if !column.folded {
+            // The fold button slides the column open or closed.
+            let asked = self.folded(spec, side, layout.page_width);
+            let id = ui.scope_id().with(("pane_grid_openness", salt, side as usize));
+            let openness = ui.ctx().animate_bool_responsive(id, !asked);
+            self.columns[side as usize].sliding = (openness > 0.0 && openness < 1.0).then_some(openness);
+            if column.sliding.is_some() {
+                // Once more, to draw where it settles.
+                ui.ctx().request_repaint();
+            }
+            if !column.folded && column.sliding.is_none() {
                 let split = SidebarSplit { main: layout.main, handle: column.handle, sidebar: column.rect };
                 let width = &mut self.columns[side as usize].width;
                 let id = ["pane_grid_resize_left", "pane_grid_resize_right"][side as usize];
                 draw_sidebar_resize_handle(ui, &split, layout.page_width, width, spec[side as usize].limits, id);
+                // Dragged to under half its least width, it folds.
+                let limits = spec[side as usize].limits;
+                if ui.ctx().is_being_dragged(ui.scope_id().with(id))
+                    && let Some(at) = ui.ctx().pointer_interact_pos()
+                {
+                    let wanted = match side {
+                        Side::Left => at.x - column.rect.left(),
+                        Side::Right => column.rect.right() - at.x,
+                    };
+                    if wanted < TAB_RAIL_WIDTH + (limits.min - TAB_RAIL_WIDTH) * 0.5 {
+                        self.set_folded(side, true);
+                        ui.ctx().stop_dragging();
+                    }
+                }
             }
             for pane in &column.panes {
                 let held = &mut self.columns[side as usize].panes[pane.pane];
@@ -455,21 +490,28 @@ impl GridState {
                 if current != was {
                     held.current = Some(current);
                 }
+                // A click turns it the other way from where it is going.
                 if folded != column.folded {
-                    self.set_folded(side, folded);
+                    self.set_folded(side, !asked);
                 }
                 handles.extend(pane.tabs.iter().enumerate().map(|(i, tab)| (*tab, pane.tab_rect(i))));
                 let (Some(content), Some(tab)) = (content, pane.tabs.iter().find(|tab| tab.id == current)) else { continue };
+                // Sliding, its tab is drawn as wide as when open, and cut.
+                let inner = content.shrink(PANE_PADDING);
+                let full = column.sliding.map_or(inner, |open| {
+                    Rect::from_min_size(inner.min, egui::vec2(open - TAB_RAIL_WIDTH - 2.0 * PANE_PADDING, inner.height()))
+                });
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("pane_grid_pane", salt, side as usize, pane.pane))
-                        .max_rect(content.shrink(PANE_PADDING))
+                        .max_rect(full)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                child.set_clip_rect(child.clip_rect().intersect(content));
                 contents(&mut child, tab);
             }
             // Over the panes, whose scroll areas reach into the gaps.
-            if !column.folded {
+            if !column.folded && column.sliding.is_none() {
                 self.draw_dividers(ui, side, column);
             }
         }

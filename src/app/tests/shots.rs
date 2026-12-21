@@ -442,6 +442,62 @@ fn app_shots_of_the_compare_view() {
 /// `BABOON_SHOT_DRAG` (`x,y,x,y`, several
 /// split by `;`) drags first, as a setup tab to another pane, and saves
 /// `model_light_dragged.png`.
+/// `BABOON_APP_SHOTS` shot of the AI Objectives page of `BABOON_SHOT_TAG`
+/// (a `.scenario` under `BLAM_TEST_H2EK`'s tags, in `BABOON_SHOT_GAME`'s
+/// kit), as `objectives_{theme}.png`; with `BABOON_SHOT_CLICK` (`x,y`, several
+/// split by `;`), `objectives_{theme}_clicked.png` after them.
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+#[ignore = "writes screenshots for a person to look at; run with BABOON_APP_SHOTS"]
+fn app_shots_of_ai_objectives() {
+    let (Some(dir), Ok(root), Ok(tag)) =
+        (std::env::var_os("BABOON_APP_SHOTS"), std::env::var("BLAM_TEST_H2EK"), std::env::var("BABOON_SHOT_TAG"))
+    else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let dir = std::path::PathBuf::from(dir);
+    let subtree = tag.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned();
+    let game = std::env::var("BABOON_SHOT_GAME").map_or(GameId::Halo2, |id| id.parse().expect("a game id"));
+    let dark = std::env::var_os("BABOON_SHOT_DARK").is_some();
+    let theme = if dark { "dark" } else { "light" };
+    let mut h = Harness::shooting().with_theme(dark);
+    h.frame(Vec::new());
+    let entries = install_kit_subtree(&mut h, &root, game, &subtree);
+    let key = entry_ending_with(&entries, &tag).key.clone();
+    h.app.select_entry(key, &h.ctx.clone());
+    let started = Instant::now();
+    let mut clicked = false;
+    loop {
+        h.frame(Vec::new());
+        if !clicked && h.painted.iter().any(|text| text.trim() == "AI Objectives") {
+            h.click("AI Objectives", 0);
+            clicked = true;
+        }
+        if clicked && started.elapsed().as_secs() > 3 {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 120, "{tag} never showed: {:?}", h.painted);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.shoot(&dir.join(format!("objectives_{theme}.png")));
+    let Ok(clicks) = std::env::var("BABOON_SHOT_CLICK") else {
+        return;
+    };
+    for click in clicks.split(';') {
+        let (x, y) = click.split_once(',').expect("x,y");
+        let target = egui::pos2(x.trim().parse().unwrap(), y.trim().parse().unwrap());
+        h.frame(vec![pointer_at(target)]);
+        h.frame(vec![primary(target, true)]);
+        h.frame(vec![primary(target, false)]);
+        for _ in 0..10 {
+            h.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    h.shoot(&dir.join(format!("objectives_{theme}_clicked.png")));
+}
+
 /// `BABOON_APP_SHOTS` shot of the Bitmap Preview of `BABOON_SHOT_TAG` (a
 /// `.bitmap` under `BLAM_TEST_H2EK`'s tags, in `BABOON_SHOT_GAME`'s kit),
 /// as `bitmap_{theme}.png`; with `BABOON_SHOT_DRAG` and `BABOON_SHOT_CLICK`
