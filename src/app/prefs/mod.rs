@@ -350,6 +350,7 @@ fn prefs_from_value(value: &Value) -> GuiPrefs {
             .filter(|width| width.is_finite())
             .unwrap_or(DEFAULT_MODEL_SETUP_WIDTH)
             .clamp(MIN_MODEL_SETUP_WIDTH, MAX_MODEL_SETUP_WIDTH),
+        preview_layouts: crate::app::ui_kit::pane_layouts::PreviewLayouts::from_json(value.get("preview_layouts")),
         model_preview_perspective: value
             .get("model_preview_perspective")
             .and_then(Value::as_bool)
@@ -1031,6 +1032,7 @@ fn prefs_to_value(prefs: &GuiPrefs, first_run_complete: bool) -> Value {
         "scroll_speed": prefs.scroll_speed,
         "zoom_speed": prefs.zoom_speed,
         "model_setup_width": prefs.model_setup_width,
+        "preview_layouts": prefs.preview_layouts.to_json(),
         "model_preview_perspective": prefs.model_preview_perspective,
         "bitmap_preview_background": prefs.bitmap_preview_view.bg.as_str(),
         "bitmap_preview_checkerboard": prefs.bitmap_preview_view.show_checkerboard,
@@ -2152,6 +2154,7 @@ mod tests {
             scroll_speed: _,
             zoom_speed: _,
             model_setup_width: _,
+            preview_layouts: _,
             model_preview_perspective: _,
             model_preview_background: _,
             model_preview_snapshot_scale: _,

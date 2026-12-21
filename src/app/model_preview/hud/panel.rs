@@ -52,6 +52,7 @@ use crate::app::ui_kit::checkbox::CheckboxUi as _;
 use crate::app::ui_kit::dock::{
     RailIcon, SidebarLimits, TAB_RAIL_WIDTH, in_rect,
 };
+use crate::app::ui_kit::pane_layouts::{LayoutChange, LayoutKind, LayoutPage, LayoutPick, draw_in_menu_strip, draw_layout_menu, split_menu_strip};
 use crate::app::ui_kit::pane_grid::{ColumnSpec, GridSpec, GridState, GridTab, Side};
 use crate::app::ui_kit::style::{grid_line, hud_area_guide, hud_title_safe_guide};
 use crate::app::ui_kit::{
@@ -419,6 +420,10 @@ pub(in crate::app) struct HudPreviewState {
     live: Vec<(String, ContentStamp, Arc<TagFile>)>,
     /// Where the page's tabs are, which of them show, and the panes' sizes.
     panes: GridState,
+    /// The saved layout the panes show (`ui_kit::pane_layouts`), and one
+    /// picked, laid out once the panes next draw.
+    layout_pick: LayoutPick,
+    pending_layout: Option<LayoutChange>,
     /// The HUDs folded shut in the Widgets pane, on a page that shows
     /// several.
     folded_huds: std::collections::HashSet<Layer>,
@@ -548,6 +553,8 @@ impl Default for HudPreviewState {
             details_docs: HashMap::new(),
             live: Vec::new(),
             panes: new_grid(),
+            layout_pick: LayoutPick::default(),
+            pending_layout: None,
             folded_huds: std::collections::HashSet::new(),
             built: None,
             pending: None,
@@ -1498,8 +1505,30 @@ fn draw_page(ui: &mut Ui, state: &mut HudPreviewState) {
     // drawn on their edges, aren't cut in half there: level with the
     // panes', drawn inside their own.
     let whole = Rect::from_min_max(whole.min, whole.max - Vec2::new(0.0, 1.0));
+    let (menus, whole) = split_menu_strip(whole);
+    // The menu row: for now the Layout menu alone.
+    draw_in_menu_strip(ui, menus, "hud_preview_menus", |ui| {
+        let panes = &state.panes;
+        let page = LayoutPage { kind: LayoutKind::Hud, matches: &|saved| panes.matches(saved), now: &|| panes.save(Vec::new()) };
+        if let Some(change) = draw_layout_menu(ui, &page, &mut state.layout_pick, false) {
+            state.pending_layout = Some(change);
+            ui.ctx().request_repaint();
+        }
+    });
+    // A new tab opens on the kind's default layout; one laid out last pass
+    // is the layout as picked.
+    if let Some(change) = state.layout_pick.start(ui.ctx(), LayoutKind::Hud) {
+        state.pending_layout = Some(change);
+    }
+    match state.pending_layout.take() {
+        Some(LayoutChange::Standard) => state.panes = new_grid(),
+        Some(LayoutChange::Apply(saved)) => state.panes = GridState::restore(&saved, &every_tab()),
+        None => {}
+    }
     let tabs = page_tabs(state);
     let layout = state.panes.layout(&GRID, whole, &tabs);
+    let panes = &state.panes;
+    state.layout_pick.settle(|| panes.save(Vec::new()));
     in_rect(ui, layout.main, "hud_preview_screen_card", |ui| {
         draw_model_preview_section_with_header_wrap(ui, SectionKind::Bitmap, "HUD Preview", None, None, |ui, part| {
             match part {

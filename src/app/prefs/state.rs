@@ -356,6 +356,8 @@ pub(in crate::app) struct GuiPrefs {
     /// The model preview's Model Setup sidebar width, dragged by its edge
     /// and shared by every tag pane.
     pub(in crate::app) model_setup_width: f32,
+    /// The layouts saved for each kind of preview, and each kind's default.
+    pub(in crate::app) preview_layouts: crate::app::ui_kit::pane_layouts::PreviewLayouts,
     /// The model preview's projection: perspective, or orthographic when
     /// cleared. Shared by every tag pane and remembered across sessions.
     pub(in crate::app) model_preview_perspective: bool,
@@ -462,6 +464,7 @@ impl Clone for GuiPrefs {
             scroll_speed: self.scroll_speed,
             zoom_speed: self.zoom_speed,
             model_setup_width: self.model_setup_width,
+            preview_layouts: self.preview_layouts.clone(),
             model_preview_perspective: self.model_preview_perspective,
             model_preview_background: self.model_preview_background,
             model_preview_snapshot_scale: self.model_preview_snapshot_scale,
@@ -572,6 +575,7 @@ impl Default for GuiPrefs {
             scroll_speed: DEFAULT_SCROLL_SPEED,
             zoom_speed: DEFAULT_ZOOM_SPEED,
             model_setup_width: DEFAULT_MODEL_SETUP_WIDTH,
+            preview_layouts: Default::default(),
             model_preview_perspective: true,
             model_preview_unsaved_edits: false,
             scene_sound: crate::app::audio::scene::SceneSoundPrefs::default(),

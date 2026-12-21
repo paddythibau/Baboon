@@ -37,6 +37,7 @@ use crate::app::model_preview::next::editor::edit::{
 use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::scenario::scenario_subjects::object_type_key;
 use super::state::with_tab_state;
+use crate::app::ui_kit::pane_layouts::{LayoutKind, LayoutPage, draw_layout_menu};
 use crate::app::ui_kit::CheckboxUi as _;
 use crate::app::ui_kit::button_icons::{
     ButtonIcon, close_menu, icon_dropdown_button, selectable_icon_button, shortcut_menu_button,
@@ -47,7 +48,7 @@ use crate::app::ui_kit::style::{foundation_group_edge, foundation_section_bar};
 /// The view card's header: the other previews' header row.
 pub const TOOLBAR_HEIGHT: f32 = crate::app::model_preview::panel::HEADER_ROW_HEIGHT;
 /// The menu strip over the panes.
-pub const MENU_STRIP_HEIGHT: f32 = 28.0;
+pub const MENU_STRIP_HEIGHT: f32 = crate::app::ui_kit::pane_layouts::MENU_STRIP_HEIGHT;
 /// The view card's corners, as the other previews' cards.
 pub const CARD_RADIUS: u8 = 5;
 /// Below this width the menus fold into one button.
@@ -272,6 +273,8 @@ pub fn draw_toolbar(ui: &mut Ui, menus: Rect, rect: Rect, page_width: f32, regis
         egui::UiBuilder::new().max_rect(menus).layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     left.spacing_mut().item_spacing.x = 2.0;
+    // The Layout menu first, as on every preview's menu row.
+    draw_layout_picker(&mut left, folded, cx);
     if folded {
         icon_dropdown_button(&mut left, ButtonIcon::Other, "Menus", |ui| {
             for menu in ToolbarMenu::ALL {
@@ -320,6 +323,25 @@ fn draw_local_chip(ui: &mut Ui, mode: ToolMode, cx: &CardCx<'_, '_>) {
 
 /// Why the scenario cannot be saved, when it cannot (P3-E: the entry's
 /// location too, through `core::document::value::unsaveable_reason`).
+/// The Layout menu: the level view's saved layouts, its icon alone on a
+/// narrow page. One picked is laid out when the sidebar next draws.
+fn draw_layout_picker(ui: &mut Ui, compact: bool, cx: &CardCx<'_, '_>) {
+    // A copy: egui's memory is locked while the tab's state is borrowed.
+    let state = with_tab_state::<SidebarState, _>(&cx.ctx, cx.tab_key, |state| state.clone());
+    let page = LayoutPage { kind: LayoutKind::Level, matches: &|saved| state.matches_layout(saved), now: &|| state.saved_layout() };
+    let mut pick = state.layout_pick.clone();
+    let change = draw_layout_menu(ui, &page, &mut pick, compact);
+    if pick != state.layout_pick || change.is_some() {
+        with_tab_state::<SidebarState, _>(&cx.ctx, cx.tab_key, |kept| {
+            kept.layout_pick = pick;
+            if change.is_some() {
+                kept.pending_layout = change;
+            }
+        });
+        cx.ctx.request_repaint();
+    }
+}
+
 fn draw_save_badge(ui: &mut Ui, cx: &CardCx<'_, '_>) {
     let Some(reason) = super::sidebar::properties::unsaveable(&cx.ctx, cx.tab_key, cx.tag) else { return };
     ui.label(egui::RichText::new("Read only").color(ui.visuals().warn_fg_color).small())

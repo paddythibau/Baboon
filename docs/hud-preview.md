@@ -17,7 +17,7 @@ The page is laid out like the Bitmap and Model Preview pages:
 - the **screen** in the middle shows the HUD;
 - the **sidebar** on the right holds the Details, Weapons, Values and Game State tabs.
 
-Every tab moves as the level view's and the Model Preview's do (see `docs/model-preview.md`, **Rearranging**): drag one by its icon to another place in its strip, to the other side, to an edge of the screen with no side, or near the top or bottom of a pane to stack it there, so Values and Game State can show at once, say. Right-click a tab for **Reset layout**. The layout lasts while the tag is open.
+Every tab moves as the level view's and the Model Preview's do (see `docs/model-preview.md`, **Rearranging**): drag one by its icon to another place in its strip, to the other side, to an edge of the screen with no side, or near the top or bottom of a pane to stack it there, so Values and Game State can show at once, say. Right-click a tab for **Reset layout**. The **Layout** menu in the row above the page saves layouts, switches between them and sets the one a new HUD page opens on (see `docs/model-preview.md`, **Layouts**).
 
 Drag the gaps between them to resize them. The footer's **About** button opens this page.
 

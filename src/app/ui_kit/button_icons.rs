@@ -160,6 +160,8 @@ pub(in crate::app) enum ButtonIcon {
     Objectives,
     NewTag,
     TableView,
+    /// A window: the Layout menu.
+    WindowMode,
     Bitmap,
     View,
     Shading,
@@ -290,6 +292,7 @@ pub(in crate::app) fn button_icon_svg(icon: ButtonIcon) -> &'static str {
         ButtonIcon::Objectives => include_root_str!("assets/tag icons/Objectives.svg"),
         ButtonIcon::NewTag => include_root_str!("assets/Button Icons/New Tag.svg"),
         ButtonIcon::TableView => include_root_str!("assets/Button Icons/Table View.svg"),
+        ButtonIcon::WindowMode => include_root_str!("assets/Button Icons/Window Mode.svg"),
         ButtonIcon::View => include_root_str!("assets/Button Icons/View.svg"),
         ButtonIcon::Shading => include_root_str!("assets/Button Icons/shading.svg"),
         ButtonIcon::Bitmap => {

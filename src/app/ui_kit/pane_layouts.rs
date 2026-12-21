@@ -1,0 +1,508 @@
+//! Saved layouts for the previews' panes (`pane_grid`): each kind of
+//! preview (the level view, the Model Preview and the HUD Preview) keeps
+//! its own named layouts and its own default, in the preferences. A layout
+//! holds where every tab is, the sides' widths, the panes' heights, the tab
+//! picked in each pane, which sides are folded and, for the level view, the
+//! cards hidden.
+//!
+//! A preview tab shows its layout in a Layout menu ([`draw_layout_menu`]):
+//! the built-in Standard first, then the saved ones. Picking one applies it;
+//! rearranging after that marks it changed, and only Save writes it. A new
+//! tab opens on its kind's default.
+//!
+//! What the user saved lives in egui's memory while the app runs
+//! ([`load_once`], [`take_changed`]), and in the preferences between runs.
+
+use eframe::egui;
+use eframe::egui::Ui;
+use serde_json::{Value, json};
+
+use super::ButtonIcon;
+use super::button_icons::{close_menu, icon_dropdown_button, icon_text_dropdown_button, selectable_icon_text_button};
+use super::style::{subtle_dark, text_dark};
+
+/// The menu row along a preview page's top, over its panes, which opens
+/// with the Layout menu.
+pub(in crate::app) const MENU_STRIP_HEIGHT: f32 = 28.0;
+
+/// `page`'s menu row, and what is left under it, a small gap below.
+pub(in crate::app) fn split_menu_strip(page: egui::Rect) -> (egui::Rect, egui::Rect) {
+    let bottom = (page.top() + MENU_STRIP_HEIGHT).min(page.bottom());
+    let menus = egui::Rect::from_min_max(page.min, egui::pos2(page.right(), bottom));
+    let below = egui::Rect::from_min_max(egui::pos2(page.left(), (bottom + 4.0).min(page.bottom())), page.max);
+    (menus, below)
+}
+
+/// Draws the Layout menu first in the menu row `menus`.
+pub(in crate::app) fn draw_in_menu_strip<R>(ui: &mut Ui, menus: egui::Rect, salt: &str, draw: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new().id_salt(salt).max_rect(menus).layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = 2.0;
+    draw(&mut child)
+}
+
+/// Which preview a layout is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::app) enum LayoutKind {
+    Level,
+    Model,
+    Hud,
+}
+
+impl LayoutKind {
+    const ALL: [Self; 3] = [Self::Level, Self::Model, Self::Hud];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Level => "level",
+            Self::Model => "model",
+            Self::Hud => "hud",
+        }
+    }
+}
+
+/// One pane, as saved: its tabs by id.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct SavedPane {
+    pub(in crate::app) tabs: Vec<String>,
+    pub(in crate::app) current: Option<String>,
+    pub(in crate::app) share: f32,
+}
+
+/// One side, as saved.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(in crate::app) struct SavedColumn {
+    pub(in crate::app) width: f32,
+    pub(in crate::app) folded: Option<bool>,
+    pub(in crate::app) panes: Vec<SavedPane>,
+}
+
+/// A page's panes as saved, `[left, right]`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(in crate::app) struct Arrangement {
+    pub(in crate::app) columns: [SavedColumn; 2],
+    /// Cards the page hides (the level view's), sorted.
+    pub(in crate::app) hidden: Vec<String>,
+}
+
+/// A layout the user saved.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct NamedLayout {
+    pub(in crate::app) name: String,
+    pub(in crate::app) arrangement: Arrangement,
+}
+
+/// One kind's layouts.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(in crate::app) struct KindLayouts {
+    pub(in crate::app) layouts: Vec<NamedLayout>,
+    /// The one a new tab opens on; `None` for Standard.
+    pub(in crate::app) default: Option<String>,
+}
+
+impl KindLayouts {
+    fn find(&self, name: &str) -> Option<&NamedLayout> {
+        self.layouts.iter().find(|layout| layout.name == name)
+    }
+
+    fn save(&mut self, name: &str, arrangement: Arrangement) {
+        match self.layouts.iter_mut().find(|layout| layout.name == name) {
+            Some(layout) => layout.arrangement = arrangement,
+            None => self.layouts.push(NamedLayout { name: name.to_owned(), arrangement }),
+        }
+    }
+
+    fn delete(&mut self, name: &str) {
+        self.layouts.retain(|layout| layout.name != name);
+        if self.default.as_deref() == Some(name) {
+            self.default = None;
+        }
+    }
+
+    fn rename(&mut self, from: &str, to: &str) {
+        if let Some(layout) = self.layouts.iter_mut().find(|layout| layout.name == from) {
+            to.clone_into(&mut layout.name);
+        }
+        if self.default.as_deref() == Some(from) {
+            self.default = Some(to.to_owned());
+        }
+    }
+}
+
+/// Every kind's layouts: what the preferences keep.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(in crate::app) struct PreviewLayouts {
+    pub(in crate::app) kinds: [KindLayouts; 3],
+}
+
+impl PreviewLayouts {
+    pub(in crate::app) fn of(&self, kind: LayoutKind) -> &KindLayouts {
+        &self.kinds[kind as usize]
+    }
+
+    fn of_mut(&mut self, kind: LayoutKind) -> &mut KindLayouts {
+        &mut self.kinds[kind as usize]
+    }
+
+    /// As the preferences write it.
+    pub(in crate::app) fn to_json(&self) -> Value {
+        let kinds = LayoutKind::ALL.iter().map(|kind| {
+            let held = self.of(*kind);
+            let layouts: Vec<Value> = held
+                .layouts
+                .iter()
+                .map(|layout| {
+                    let columns: Vec<Value> = layout.arrangement.columns.iter().map(column_json).collect();
+                    json!({ "name": layout.name, "hidden": layout.arrangement.hidden, "columns": columns })
+                })
+                .collect();
+            (kind.key().to_owned(), json!({ "default": held.default, "layouts": layouts }))
+        });
+        Value::Object(kinds.collect())
+    }
+
+    /// As the preferences read it: anything malformed is left out.
+    pub(in crate::app) fn from_json(value: Option<&Value>) -> Self {
+        let mut layouts = Self::default();
+        let Some(value) = value else {
+            return layouts;
+        };
+        for kind in LayoutKind::ALL {
+            let Some(held) = value.get(kind.key()) else { continue };
+            let into = layouts.of_mut(kind);
+            for layout in held.get("layouts").and_then(Value::as_array).into_iter().flatten() {
+                let Some(name) = layout.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) else { continue };
+                let columns = layout.get("columns").and_then(Value::as_array);
+                let column = |at: usize| columns.and_then(|columns| columns.get(at)).map(read_column).unwrap_or_default();
+                let mut hidden: Vec<String> = strings(layout.get("hidden"));
+                hidden.sort();
+                into.save(name, Arrangement { columns: [column(0), column(1)], hidden });
+            }
+            into.default = held.get("default").and_then(Value::as_str).filter(|name| into.find(name).is_some()).map(str::to_owned);
+        }
+        layouts
+    }
+}
+
+fn column_json(column: &SavedColumn) -> Value {
+    let panes: Vec<Value> = column
+        .panes
+        .iter()
+        .map(|pane| json!({ "tabs": pane.tabs, "current": pane.current, "share": pane.share }))
+        .collect();
+    json!({ "width": column.width, "folded": column.folded, "panes": panes })
+}
+
+fn read_column(value: &Value) -> SavedColumn {
+    let number = |value: Option<&Value>| value.and_then(Value::as_f64).map(|number| number as f32).filter(|number| number.is_finite());
+    let panes = value.get("panes").and_then(Value::as_array).into_iter().flatten().map(|pane| SavedPane {
+        tabs: strings(pane.get("tabs")),
+        current: pane.get("current").and_then(Value::as_str).map(str::to_owned),
+        share: number(pane.get("share")).filter(|share| *share > 0.0).unwrap_or(1.0),
+    });
+    SavedColumn {
+        width: number(value.get("width")).unwrap_or(0.0),
+        folded: value.get("folded").and_then(Value::as_bool),
+        panes: panes.filter(|pane| !pane.tabs.is_empty()).collect(),
+    }
+}
+
+fn strings(value: Option<&Value>) -> Vec<String> {
+    value.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// The layouts in egui's memory, and whether they changed since the
+/// preferences last took them.
+#[derive(Clone, Default)]
+struct Library {
+    layouts: PreviewLayouts,
+    loaded: bool,
+    changed: bool,
+}
+
+fn library_id() -> egui::Id {
+    egui::Id::unique("pane_layouts_library")
+}
+
+fn with_library<R>(ctx: &egui::Context, f: impl FnOnce(&mut Library) -> R) -> R {
+    ctx.data_mut(|data| f(data.get_temp_mut_or_default::<Library>(library_id())))
+}
+
+/// Takes the preferences' layouts, the first time only: from then on egui's
+/// memory holds them, and [`take_changed`] hands back what changed.
+pub(in crate::app) fn load_once(ctx: &egui::Context, saved: &PreviewLayouts) {
+    with_library(ctx, |library| {
+        if !library.loaded {
+            library.layouts = saved.clone();
+            library.loaded = true;
+        }
+    });
+}
+
+/// The layouts, once they changed, for the preferences to keep.
+pub(in crate::app) fn take_changed(ctx: &egui::Context) -> Option<PreviewLayouts> {
+    with_library(ctx, |library| std::mem::take(&mut library.changed).then(|| library.layouts.clone()))
+}
+
+/// Which layout a page shows, kept with the page.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(in crate::app) struct LayoutPick {
+    /// The saved layout picked last; `None` for Standard.
+    name: Option<String>,
+    /// The page as it was laid out just after that pick: anything else is
+    /// a change. Taken the pass after the pick, once the page laid it out.
+    applied: Option<Arrangement>,
+    /// [`Self::applied`] is to be taken this pass.
+    capture: bool,
+    /// The page has taken its kind's default.
+    started: bool,
+}
+
+/// What the page is asked to do with its panes.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) enum LayoutChange {
+    /// Every tab where it starts, nothing hidden.
+    Standard,
+    Apply(Arrangement),
+}
+
+impl LayoutPick {
+    /// The first pass of a page: its kind's default, if the user set one.
+    pub(in crate::app) fn start(&mut self, ctx: &egui::Context, kind: LayoutKind) -> Option<LayoutChange> {
+        if std::mem::replace(&mut self.started, true) {
+            return None;
+        }
+        self.capture = true;
+        let default = with_library(ctx, |library| {
+            let held = library.layouts.of(kind);
+            held.default.as_ref().and_then(|name| held.find(name)).map(|layout| (layout.name.clone(), layout.arrangement.clone()))
+        });
+        let (name, arrangement) = default?;
+        self.name = Some(name);
+        Some(LayoutChange::Apply(arrangement))
+    }
+
+    /// Once the page has laid out what it was asked to: what it shows now
+    /// is the layout as picked.
+    pub(in crate::app) fn settle(&mut self, now: impl FnOnce() -> Arrangement) {
+        if std::mem::take(&mut self.capture) {
+            self.applied = Some(now());
+        }
+    }
+}
+
+/// The page's panes as the Layout menu reads them.
+pub(in crate::app) struct LayoutPage<'a> {
+    pub(in crate::app) kind: LayoutKind,
+    /// Whether the panes are as `Arrangement` has them.
+    pub(in crate::app) matches: &'a dyn Fn(&Arrangement) -> bool,
+    /// The panes as they are, to save.
+    pub(in crate::app) now: &'a dyn Fn() -> Arrangement,
+}
+
+/// A name being typed in the menu.
+#[derive(Clone, Default)]
+struct Naming {
+    /// Renaming this layout; `None` saves a new one.
+    renaming: Option<String>,
+    text: String,
+    open: bool,
+}
+
+/// The Layout menu: which layout shows (marked • once changed), the saved
+/// ones to switch to, and Save, Save As, Set as Default, Rename and Delete.
+/// What the page should do, when a layout was picked.
+/// `compact` draws the icon alone.
+pub(in crate::app) fn draw_layout_menu(ui: &mut Ui, page: &LayoutPage<'_>, pick: &mut LayoutPick, compact: bool) -> Option<LayoutChange> {
+    let ctx = ui.ctx().clone();
+    // A layout deleted since it was picked: the page is Standard, changed.
+    let kept = |name: &str| with_library(&ctx, |library| library.layouts.of(page.kind).find(name).is_some());
+    if pick.name.as_deref().is_some_and(|name| !kept(name)) {
+        pick.name = None;
+        pick.applied = None;
+    }
+    let changed = !pick.capture && pick.applied.as_ref().is_none_or(|applied| !(page.matches)(applied));
+    let shown = pick.name.as_deref().unwrap_or(STANDARD);
+    let label = if changed { format!("{shown} \u{2022}") } else { shown.to_owned() };
+    let naming_id = egui::Id::unique(("pane_layouts_naming", page.kind));
+    let mut change = None;
+    let mut edit: Option<LayoutEdit> = None;
+    let tip = format!("Layout: {shown}{}", if changed { " (changed)" } else { "" });
+    let menu = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+        if compact {
+            icon_dropdown_button(ui, ButtonIcon::WindowMode, &tip, add)
+        } else {
+            let response = icon_text_dropdown_button(ui, ButtonIcon::WindowMode, &label, add);
+            let hover = response.response.on_hover_text(&tip);
+            egui::InnerResponse::new(response.inner, hover)
+        }
+    };
+    let response = menu(ui, &mut |ui| {
+        ui.set_min_width(220.0);
+        // Read while the menu is open only.
+        let held = with_library(&ctx, |library| library.layouts.of(page.kind).clone());
+        let choice = |ui: &mut Ui, name: &str, picked: bool, default: bool| {
+            let text = if default { format!("{name}  (default)") } else { name.to_owned() };
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                selectable_icon_text_button(ui, ButtonIcon::WindowMode, text, picked)
+            })
+            .inner
+        };
+        if choice(ui, STANDARD, pick.name.is_none(), held.default.is_none())
+            .on_hover_text("Every tab where it starts.")
+            .clicked()
+        {
+            pick.name = None;
+            pick.capture = true;
+            change = Some(LayoutChange::Standard);
+            close_menu(ui);
+        }
+        for layout in &held.layouts {
+            let picked = pick.name.as_deref() == Some(layout.name.as_str());
+            if choice(ui, &layout.name, picked, held.default.as_deref() == Some(layout.name.as_str())).clicked() {
+                pick.name = Some(layout.name.clone());
+                pick.capture = true;
+                change = Some(LayoutChange::Apply(layout.arrangement.clone()));
+                close_menu(ui);
+            }
+        }
+        let mut naming = ctx.data(|data| data.get_temp::<Naming>(naming_id)).unwrap_or_default();
+        // Once rearranged: keep it in the layout shown, or as a new one.
+        if changed {
+            ui.separator();
+            let current = pick.name.clone();
+            if ui
+                .add_enabled(current.is_some(), egui::Button::new("Save Current Layout"))
+                .on_hover_text("Keep the panes as they are now in the layout shown.")
+                .on_disabled_hover_text("Standard stays as it is: save the panes as a new layout.")
+                .clicked()
+                && let Some(name) = current
+            {
+                let arrangement = (page.now)();
+                pick.applied = Some(arrangement.clone());
+                edit = Some(Box::new(move |held| held.save(&name, arrangement)));
+                close_menu(ui);
+            }
+            if ui.button("Save as New Layout\u{2026}").on_hover_text("Name the panes as they are now as a layout of their own.").clicked() {
+                naming = Naming { renaming: None, text: String::new(), open: true };
+            }
+        }
+        ui.separator();
+        let is_default = held.default == pick.name;
+        if ui
+            .add_enabled(!is_default, egui::Button::new("Set as Default"))
+            .on_hover_text("New tabs of this kind open on it.")
+            .clicked()
+        {
+            let name = pick.name.clone();
+            edit = Some(Box::new(move |held| held.default = name));
+            close_menu(ui);
+        }
+        if let Some(name) = pick.name.clone() {
+            if ui.button("Rename\u{2026}").clicked() {
+                naming = Naming { renaming: Some(name.clone()), text: name.clone(), open: true };
+            }
+            if ui.button(format!("Delete \u{201c}{name}\u{201d}")).clicked() {
+                pick.name = None;
+                pick.applied = None;
+                edit = Some(Box::new(move |held| held.delete(&name)));
+                close_menu(ui);
+            }
+        }
+        if naming.open {
+            ui.separator();
+            ui.label(egui::RichText::new(if naming.renaming.is_some() { "New name" } else { "Name" }).color(subtle_dark()).small());
+            let field = ui.add(egui::TextEdit::singleline(&mut naming.text).desired_width(200.0).hint_text("Layout name"));
+            if !field.has_focus() && naming.text.is_empty() {
+                field.request_focus();
+            }
+            let name = naming.text.trim().to_owned();
+            let clash = held.find(&name).is_some() && naming.renaming.as_deref() != Some(name.as_str());
+            let valid = !name.is_empty() && name != STANDARD && !clash;
+            if clash {
+                ui.label(egui::RichText::new("A layout has that name.").color(text_dark()).small());
+            }
+            let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                let confirm = ui.add_enabled(valid, egui::Button::new(if naming.renaming.is_some() { "Rename" } else { "Save" }));
+                if valid && (confirm.clicked() || entered) {
+                    match naming.renaming.take() {
+                        Some(from) => edit = Some(Box::new(move |held: &mut KindLayouts| held.rename(&from, &name))),
+                        None => {
+                            let arrangement = (page.now)();
+                            pick.applied = Some(arrangement.clone());
+                            let saved = name.clone();
+                            edit = Some(Box::new(move |held: &mut KindLayouts| held.save(&saved, arrangement)));
+                        }
+                    }
+                    pick.name = Some(naming.text.trim().to_owned());
+                    naming = Naming::default();
+                    close_menu(ui);
+                }
+                if ui.button("Cancel").clicked() {
+                    naming = Naming::default();
+                }
+            });
+        }
+        ctx.data_mut(|data| data.insert_temp(naming_id, naming));
+    });
+    // Closed: a name half typed goes.
+    if response.inner.is_none() {
+        ctx.data_mut(|data| data.remove::<Naming>(naming_id));
+    }
+    if let Some(edit) = edit {
+        with_library(&ctx, |library| {
+            edit(library.layouts.of_mut(page.kind));
+            library.changed = true;
+        });
+    }
+    change
+}
+
+/// A change to a kind's layouts, made once the menu has drawn.
+type LayoutEdit = Box<dyn FnOnce(&mut KindLayouts)>;
+
+/// The built-in layout's name.
+const STANDARD: &str = "Standard";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arrangement(width: f32) -> Arrangement {
+        let pane = SavedPane { tabs: vec!["a".into(), "b".into()], current: Some("b".into()), share: 2.0 };
+        Arrangement {
+            columns: [SavedColumn::default(), SavedColumn { width, folded: Some(true), panes: vec![pane] }],
+            hidden: vec!["log".into()],
+        }
+    }
+
+    #[test]
+    fn layouts_survive_the_preferences() {
+        let mut layouts = PreviewLayouts::default();
+        layouts.of_mut(LayoutKind::Model).save("Wide", arrangement(500.0));
+        layouts.of_mut(LayoutKind::Model).default = Some("Wide".into());
+        layouts.of_mut(LayoutKind::Hud).save("Values", arrangement(300.0));
+        let back = PreviewLayouts::from_json(Some(&layouts.to_json()));
+        assert_eq!(back, layouts);
+        // A default naming no layout is dropped.
+        let mut value = layouts.to_json();
+        value["hud"]["default"] = json!("Gone");
+        assert_eq!(PreviewLayouts::from_json(Some(&value)).of(LayoutKind::Hud).default, None);
+        assert_eq!(PreviewLayouts::from_json(None), PreviewLayouts::default());
+    }
+
+    #[test]
+    fn a_renamed_or_deleted_default_follows() {
+        let mut held = KindLayouts::default();
+        held.save("A", arrangement(1.0));
+        held.default = Some("A".into());
+        held.rename("A", "B");
+        assert_eq!(held.default.as_deref(), Some("B"));
+        assert!(held.find("B").is_some() && held.find("A").is_none());
+        held.delete("B");
+        assert_eq!(held.default, None);
+        assert!(held.layouts.is_empty());
+    }
+}

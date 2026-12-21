@@ -277,6 +277,56 @@ fn a_hud_tab_stacks_under_another_and_resets() {
     assert!(!(shows(&page, "Values") && shows(&page, "Game State")), "one pane again: {:?}", page.h.painted);
 }
 
+/// A layout saved from the Layout menu is kept in the preferences, comes
+/// back when picked after Standard, and, set as the default, is the one a
+/// new page opens on.
+#[test]
+fn a_saved_layout_switches_back_and_opens_new_pages() {
+    use crate::app::ui_kit::pane_layouts::LayoutKind;
+    let mut page = Page::open(&REACH);
+    let shows = |page: &Page, card: &str| page.h.painted.iter().any(|text| text.trim() == card);
+    let both = |page: &Page| shows(page, "Values") && shows(page, "Game State");
+    assert!(shows(&page, "Standard") && !shows(&page, "Standard \u{2022}"), "opens unchanged: {:?}", page.h.painted);
+    page.h.click_rail("Values");
+    let rail = |page: &Page, tip: &str| {
+        let id = crate::app::ui_kit::dock::rail_button_id(tip);
+        page.h.ctx.data(|data| data.get_temp::<egui::Rect>(id)).unwrap_or_else(|| panic!("no {tip:?}")).center()
+    };
+    let from = rail(&page, "Game State");
+    page.h.drag(from, egui::pos2(from.x + 120.0, page.h.screen.y - 90.0) - from);
+    assert!(both(&page));
+    assert!(shows(&page, "Standard \u{2022}"), "changed from Standard: {:?}", page.h.painted);
+
+    page.h.click("Standard \u{2022}", 0);
+    page.h.click("Save as New Layout\u{2026}", 0);
+    page.h.frame(vec![egui::Event::Text("Tuning".to_owned())]);
+    page.h.click("Save", 0);
+    page.h.idle(4);
+    let kept = &page.h.app.model.prefs.preview_layouts;
+    assert_eq!(kept.of(LayoutKind::Hud).layouts.iter().map(|layout| layout.name.as_str()).collect::<Vec<_>>(), ["Tuning"]);
+    assert!(shows(&page, "Tuning"), "the menu names it: {:?}", page.h.painted);
+
+    page.h.click("Tuning", 0);
+    page.h.click("Standard  (default)", 0);
+    page.h.idle(4);
+    assert!(!both(&page), "Standard: one pane");
+    page.h.click("Standard", 0);
+    page.h.click("Tuning", 0);
+    page.h.idle(4);
+    assert!(both(&page), "Tuning again: {:?}", page.h.painted);
+    assert!(!shows(&page, "Tuning \u{2022}"), "as saved");
+
+    page.h.click("Tuning", 0);
+    page.h.click("Set as Default", 0);
+    page.h.idle(4);
+    assert_eq!(page.h.app.model.prefs.preview_layouts.of(LayoutKind::Hud).default.as_deref(), Some("Tuning"));
+    // A page opened afresh starts on it.
+    page.h.app.views[page.id].caches.model_previews.get_mut(&page.weapon).unwrap().hud = Default::default();
+    page.settle();
+    page.h.idle(4);
+    assert!(both(&page), "the default: {:?}", page.h.painted);
+}
+
 /// The Materials card on "None" counts only its own documents: a HUD tag
 /// the Details card holds for the same page is neither let go of nor asked
 /// to be, every frame.

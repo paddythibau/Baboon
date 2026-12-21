@@ -224,6 +224,10 @@ pub(in crate::app) struct ModelPreviewState {
     pub(in crate::app) focus: [f32; 3],
     /// Where the setup's tabs are, and which of them show.
     pub(in crate::app) setup_grid: crate::app::ui_kit::pane_grid::GridState,
+    /// The saved layout the setup panes show (`ui_kit::pane_layouts`), and
+    /// one picked, laid out once the panes next draw.
+    pub(in crate::app) layout_pick: crate::app::ui_kit::pane_layouts::LayoutPick,
+    pub(in crate::app) pending_layout: Option<crate::app::ui_kit::pane_layouts::LayoutChange>,
     /// The Material Editor, while the sidebar's Materials card is open: what
     /// it shows and what the pointer is over, which the viewport lights.
     pub(in crate::app) material_editor: Option<super::material_editor::MaterialEditorState>,
@@ -345,6 +349,8 @@ impl Default for ModelPreviewState {
             pitch: DEFAULT_PITCH,
             focus: [0.0; 3],
             setup_grid: super::panel::new_setup_grid(),
+            layout_pick: Default::default(),
+            pending_layout: None,
             material_editor: None,
             material_editor_closed: None,
             material_slot: None,

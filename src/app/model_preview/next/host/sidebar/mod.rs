@@ -65,6 +65,7 @@ use eframe::egui::{Rect, Ui};
 use super::panel::LevelViewInner;
 use crate::app::model_preview::next::overlay as ov;
 use super::state::with_tab_state;
+use crate::app::ui_kit::pane_layouts::{Arrangement, LayoutChange, LayoutKind, LayoutPick};
 pub use super::toolbar::{ToolMode, ToolbarMenu};
 pub use self::log::LogLevel;
 use crate::app::editor::FieldEditContext;
@@ -342,6 +343,10 @@ pub struct SidebarState {
     pub collapsed: HashSet<CardId>,
     /// Where the tabs are, and the panes' sizes.
     pub(in crate::app) grid: GridState,
+    /// The saved layout shown (`ui_kit::pane_layouts`), and one picked, laid
+    /// out once the sidebar next draws.
+    pub(in crate::app) layout_pick: LayoutPick,
+    pub(in crate::app) pending_layout: Option<LayoutChange>,
 }
 
 impl Default for SidebarState {
@@ -350,6 +355,8 @@ impl Default for SidebarState {
             hidden: HashSet::new(),
             collapsed: HashSet::new(),
             grid: GridState::new([LEFT_DEFAULT_WIDTH, DEFAULT_WIDTH]),
+            layout_pick: LayoutPick::default(),
+            pending_layout: None,
         }
     }
 }
@@ -361,6 +368,33 @@ impl SidebarState {
 
     pub fn set_hidden(&mut self, card: CardId, hidden: bool) {
         set_hidden(&mut self.hidden, card, hidden);
+    }
+
+    /// The panes and the hidden cards, as a saved layout keeps them.
+    pub(in crate::app) fn saved_layout(&self) -> Arrangement {
+        let mut hidden: Vec<String> = self.hidden.iter().map(|card| card.0.to_owned()).collect();
+        hidden.sort_unstable();
+        self.grid.save(hidden)
+    }
+
+    /// Whether the panes and hidden cards are as `saved` has them.
+    pub(in crate::app) fn matches_layout(&self, saved: &Arrangement) -> bool {
+        self.grid.matches(saved)
+            && self.hidden.len() == saved.hidden.len()
+            && saved.hidden.iter().all(|name| self.hidden.iter().any(|card| card.0 == name))
+    }
+
+    /// Lays out `change` among `game`'s tabs: Standard is the panes as they
+    /// start, every card shown.
+    fn apply_layout(&mut self, change: LayoutChange, registry: &[CardDef], game: Option<GameId>) {
+        let fresh = Self::default();
+        match change {
+            LayoutChange::Standard => (self.hidden, self.grid) = (fresh.hidden, fresh.grid),
+            LayoutChange::Apply(saved) => {
+                self.grid = GridState::restore(&saved, &self.grid_tabs(registry, game));
+                self.hidden = registry.iter().map(|card| card.id).filter(|card| saved.hidden.iter().any(|name| name == card.0)).collect();
+            }
+        }
     }
 
     /// Whether the sidebar is folded to its tabs on a page `page_width` wide.
@@ -489,6 +523,15 @@ pub(in crate::app) fn draw_sidebar(ui: &mut Ui, layout: &GridLayout, registry: &
     let (tab_key, game) = (cx.tab_key, cx.game);
     let mut state = with_tab_state::<SidebarState, _>(&ctx, tab_key, |state| state.clone());
     let before = state.clone();
+    // A new tab opens on the kind's default layout; one laid out last pass
+    // is the layout as picked.
+    if let Some(change) = state.layout_pick.start(&ctx, LayoutKind::Level) {
+        state.pending_layout = Some(change);
+    }
+    if state.pending_layout.is_none() {
+        let saved = state.saved_layout();
+        state.layout_pick.settle(|| saved);
+    }
     let pending = with_tab_state::<PendingReveal, _>(&ctx, tab_key, std::mem::take);
     let every_tab = state.every_tab(registry, game);
     let revealed = pending.card.filter(|card| every_tab.iter().any(|tab| tab.cards.iter().any(|held| held.id == *card)));
@@ -502,7 +545,7 @@ pub(in crate::app) fn draw_sidebar(ui: &mut Ui, layout: &GridLayout, registry: &
     let grid_tabs = state.grid_tabs(registry, game);
     let mut out = SidebarOutput::default();
     let mut action = None;
-    let SidebarState { hidden, collapsed, grid } = &mut state;
+    let SidebarState { hidden, collapsed, grid, .. } = &mut state;
     let shown: Vec<SidebarTab<'_>> = every_tab
         .iter()
         .map(|tab| SidebarTab { cards: tab.cards.iter().copied().filter(|card| !hidden.contains(&card.id)).collect(), ..*tab })
@@ -531,6 +574,11 @@ pub(in crate::app) fn draw_sidebar(ui: &mut Ui, layout: &GridLayout, registry: &
 
     if let Some((card, act)) = action {
         apply_action(&mut state, card, act);
+    }
+    // Laid out from the next pass.
+    if let Some(change) = state.pending_layout.take() {
+        state.apply_layout(change, registry, game);
+        ctx.request_repaint();
     }
     if state != before {
         with_tab_state::<SidebarState, _>(&ctx, tab_key, |kept| *kept = state);

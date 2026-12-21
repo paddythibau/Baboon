@@ -7,6 +7,7 @@
 use crate::app::ui_kit::button_icons::{ButtonIcon, close_menu, icon_button, icon_text_button};
 use crate::app::ui_kit::dock::{SidebarLimits, TAB_RAIL_WIDTH};
 use crate::app::ui_kit::pane_grid::{ColumnSpec, GridLayout, GridSpec, GridState, GridTab, Side};
+use crate::app::ui_kit::pane_layouts::{LayoutChange, LayoutKind, LayoutPage, draw_in_menu_strip, draw_layout_menu, split_menu_strip};
 use crate::app::ui_kit::style::{subtle_dark, text_dark};
 use crate::app::{GameId, TagEntry, TagNameIndex};
 use crate::app::editor::FieldEditContext;
@@ -361,6 +362,8 @@ pub(in crate::app::model_preview) struct PanelRects {
     pub(in crate::app::model_preview) setup: GridLayout,
     /// The Animation Player, along the bottom.
     pub(in crate::app::model_preview) animation: Rect,
+    /// The menu row along the top, over the rest.
+    pub(in crate::app::model_preview) menus: Rect,
 }
 
 /// A column of the setup's panes, with its tab strip: the width the
@@ -413,12 +416,13 @@ pub(in crate::app::model_preview) fn panel_rects(
     setup_width: f32,
     tabs: &[GridTab],
 ) -> PanelRects {
+    let (menus, page) = split_menu_strip(page);
     let animation_height = animation_card_height(page.width());
     let animation = Rect::from_min_max(egui::pos2(page.left(), page.bottom() - animation_height), page.max);
     let bottom = (animation.top() - MODEL_PREVIEW_SECTION_GAP).max(page.top());
     let above = Rect::from_min_max(page.min, egui::pos2(page.right(), bottom));
     state.setup_grid.set_width(Side::Right, setup_width + TAB_RAIL_WIDTH);
-    PanelRects { setup: state.setup_grid.layout(&SETUP_GRID, above, tabs), animation }
+    PanelRects { setup: state.setup_grid.layout(&SETUP_GRID, above, tabs), animation, menus }
 }
 
 /// The least width of a column showing a shader's grid: the grid's own,
@@ -534,6 +538,18 @@ fn draw_setup_panes(
     requests: &mut SetupRequests,
     live: bool,
 ) {
+    // A new tab opens on the kind's default layout; one laid out last pass
+    // is the layout as picked.
+    if let Some(change) = state.layout_pick.start(ui.ctx(), LayoutKind::Model) {
+        state.pending_layout = Some(change);
+    }
+    if state.pending_layout.is_none() {
+        let grid = &state.setup_grid;
+        state.layout_pick.settle(|| grid.save(Vec::new()));
+    }
+    if live {
+        draw_in_menu_strip(ui, setup.rects.menus, "model_preview_menus", |ui| draw_layout_picker(ui, state, false));
+    }
     // Out of the state while its cards, which take all of it, draw.
     let mut grid = std::mem::replace(&mut state.setup_grid, new_setup_grid());
     let mut materials_shown = false;
@@ -565,6 +581,14 @@ fn draw_setup_panes(
     }
     if reset {
         grid = new_setup_grid();
+    }
+    // Laid out from the next pass.
+    if let Some(change) = state.pending_layout.take() {
+        grid = match change {
+            LayoutChange::Standard => new_setup_grid(),
+            LayoutChange::Apply(saved) => GridState::restore(&saved, &every_setup_tab()),
+        };
+        ui.ctx().request_repaint();
     }
     *setup_width = grid.width(Side::Right) - TAB_RAIL_WIDTH;
     state.setup_grid = grid;
@@ -687,6 +711,17 @@ pub(in crate::app::model_preview) fn draw_preview_header(
             }
         },
     );
+}
+
+/// The Layout menu, first in the page's menu row: the setup panes' saved
+/// layouts. One picked is laid out when the panes next draw
+/// ([`draw_setup_panes`]).
+fn draw_layout_picker(ui: &mut Ui, state: &mut ModelPreviewState, compact: bool) {
+    let grid = &state.setup_grid;
+    let page = LayoutPage { kind: LayoutKind::Model, matches: &|saved| grid.matches(saved), now: &|| grid.save(Vec::new()) };
+    if let Some(change) = draw_layout_menu(ui, &page, &mut state.layout_pick, compact) {
+        state.pending_layout = Some(change);
+    }
 }
 
 /// The header's model and armature toggles; false for a tag with none.

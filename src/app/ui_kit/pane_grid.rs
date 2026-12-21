@@ -19,6 +19,7 @@ use super::dock::{
     RailIcon, RailTab, SidebarLimits, SidebarSplit, TAB_RAIL_WIDTH, draw_pane_rail, draw_sidebar_resize_handle, paint_rail_icon,
     pane_rail_tab_rect, pane_rail_tabs_height, split_left_sidebar, split_sidebar,
 };
+use super::pane_layouts::{Arrangement, SavedColumn, SavedPane};
 use super::style::{foundation_group_edge, foundation_section_bar};
 
 /// How many panes a column stacks.
@@ -265,6 +266,70 @@ impl GridState {
         if self.columns[side as usize].folded == Some(true) {
             self.set_folded(side, false);
         }
+    }
+
+    /// As a layout keeps it, with `hidden` cards.
+    pub(in crate::app) fn save(&self, hidden: Vec<String>) -> Arrangement {
+        Arrangement {
+            columns: self.columns.each_ref().map(|column| SavedColumn {
+                width: column.width,
+                folded: column.folded,
+                panes: column
+                    .panes
+                    .iter()
+                    .map(|pane| SavedPane {
+                        tabs: pane.tabs.iter().map(|tab| (*tab).to_owned()).collect(),
+                        current: pane.current.map(str::to_owned),
+                        share: pane.share,
+                    })
+                    .collect(),
+            }),
+            hidden,
+        }
+    }
+
+    /// `saved`, among `tabs` (every tab the page can have): a tab it names
+    /// that the page lacks is left out, and one it doesn't name finds its
+    /// home when the page is laid out.
+    pub(in crate::app) fn restore(saved: &Arrangement, tabs: &[GridTab]) -> Self {
+        let known = |id: &str| tabs.iter().find(|tab| tab.id == id).map(|tab| tab.id);
+        Self {
+            columns: saved.columns.each_ref().map(|column| Column {
+                width: column.width,
+                folded: column.folded,
+                panes: column
+                    .panes
+                    .iter()
+                    .map(|pane| Pane {
+                        tabs: pane.tabs.iter().filter_map(|id| known(id)).collect(),
+                        current: pane.current.as_deref().and_then(known),
+                        share: pane.share,
+                    })
+                    .filter(|pane| !pane.tabs.is_empty())
+                    .collect(),
+            }),
+        }
+    }
+
+    /// Whether the panes are as `saved` has them, its hidden cards aside. A
+    /// tab `saved` doesn't name (one the page gained since, such as a
+    /// biped's Weapons once its HUD is read) doesn't count, nor does a pane
+    /// holding only such tabs.
+    pub(in crate::app) fn matches(&self, saved: &Arrangement) -> bool {
+        let named = |id: &str| saved.columns.iter().flat_map(|column| &column.panes).any(|pane| pane.tabs.iter().any(|tab| tab == id));
+        self.columns.iter().zip(&saved.columns).all(|(column, saved)| {
+            let mut panes = column.panes.iter().filter(|pane| pane.tabs.iter().any(|tab| named(tab)));
+            column.width == saved.width
+                && column.folded == saved.folded
+                && saved.panes.iter().all(|saved| {
+                    panes.next().is_some_and(|pane| {
+                        pane.share == saved.share
+                            && pane.current.is_none_or(|current| !named(current) || Some(current) == saved.current.as_deref())
+                            && pane.tabs.iter().copied().filter(|tab| named(tab)).eq(saved.tabs.iter().map(String::as_str))
+                    })
+                })
+                && panes.next().is_none()
+        })
     }
 
     fn take(&mut self, side: Side, pane: usize, index: usize) {
@@ -714,6 +779,35 @@ mod tests {
         // Moved, it widens the column it is in.
         state.move_tab(&tabs, "b", TabDrop::Into { side: Side::Left, pane: 0, index: 0 });
         assert_eq!((width(&mut state, Side::Left), width(&mut state, Side::Right)), (500.0, 320.0));
+    }
+
+    #[test]
+    fn a_saved_layout_comes_back_as_it_was() {
+        let mut state = state();
+        state.layout(&SPEC, area(), &TABS);
+        state.move_tab(&TABS, "a", TabDrop::Column(Side::Left));
+        state.move_tab(&TABS, "b", split(0, true));
+        state.set_folded(Side::Right, true);
+        state.set_width(Side::Left, 333.0);
+        let saved = state.save(Vec::new());
+        assert!(state.matches(&saved));
+        let back = GridState::restore(&saved, &TABS);
+        assert_eq!(back, state);
+        // A tab the page no longer has is left out, and the rest stand.
+        let fewer = GridState::restore(&saved, &TABS[..3]);
+        assert_eq!(fewer.ids()[1], [vec!["b"]]);
+        // A tab the layout didn't name doesn't count.
+        let mut without_c = saved.clone();
+        for column in &mut without_c.columns {
+            for pane in &mut column.panes {
+                pane.tabs.retain(|tab| tab != "c");
+            }
+            column.panes.retain(|pane| !pane.tabs.is_empty());
+        }
+        assert!(state.matches(&without_c), "{without_c:?}");
+        // Moved after, it no longer matches.
+        state.move_tab(&TABS, "c", TabDrop::Column(Side::Left));
+        assert!(!state.matches(&saved));
     }
 
     #[test]

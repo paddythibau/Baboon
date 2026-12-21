@@ -450,6 +450,7 @@ pub(in crate::app) fn draw_tag_body(
     let mut status = cx.model.status.clone();
     let mut sound_queue = std::collections::VecDeque::new();
     let mut model_setup_width = cx.model.prefs.model_setup_width;
+    crate::app::ui_kit::pane_layouts::load_once(ui.ctx(), &cx.model.prefs.preview_layouts);
 
     // Taken rather than read: it is a one-shot, and egui remembers the
     // state each container lands in, so forcing it for a single frame is
@@ -822,6 +823,9 @@ pub(in crate::app) fn draw_tag_body(
     } = outputs;
     if model_setup_width != cx.model.prefs.model_setup_width {
         cx.edit_prefs(move |prefs| prefs.model_setup_width = model_setup_width);
+    }
+    if let Some(layouts) = crate::app::ui_kit::pane_layouts::take_changed(ui.ctx()) {
+        cx.edit_prefs(move |prefs| prefs.preview_layouts = layouts);
     }
     if status != cx.model.status {
         cx.set_status(status);
