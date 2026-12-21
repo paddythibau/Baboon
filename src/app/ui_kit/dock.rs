@@ -338,7 +338,8 @@ fn rail_button(
     } else if response.hovered() && ui.is_enabled() {
         painter.rect_filled(rect.with_max_x(rect.right() - TAB_RAIL_INSET), f32::from(radius) - 1.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
-    let glyph = Rect::from_center_size(egui::pos2(rect.center().x - if picked { 0.0 } else { TAB_RAIL_INSET * 0.5 }, rect.center().y), egui::Vec2::splat(16.0));
+    // Centred in the strip, picked or not, so the icon never shifts.
+    let glyph = Rect::from_center_size(egui::pos2(rect.center().x - TAB_RAIL_INSET * 0.5, rect.center().y), egui::Vec2::splat(16.0));
     paint_rail_icon(ui, icon, glyph);
     response
 }
