@@ -155,6 +155,10 @@ pub(in crate::app) struct ObjectivesViewState {
     /// The bottom of the last task row drawn: a click in the table below it
     /// selects nothing.
     rows_bottom: f32,
+    /// Where a dragged task would land, drawn once every row is: drawn with
+    /// its row, the next row's fill would cover the half of a line between
+    /// them that runs over it.
+    drop_marker: Vec<egui::Shape>,
     /// Tasks whose children are hidden, by block index; forgotten when the
     /// objective or its task count changes, since indices move.
     collapsed: HashSet<usize>,
@@ -1652,6 +1656,7 @@ fn draw_task_table(
                     draw_task_row(ui, root, &element, row, state, edit);
                 }
                 draw_tie_seams(ui, o, state, edit);
+                ui.painter().extend(state.drop_marker.drain(..));
                 if table.tree.is_empty() {
                     ui.label(RichText::new("No tasks. Add one with Add Task.").color(subtle_dark()));
                 }
@@ -2774,18 +2779,17 @@ fn handle_drop(
     // A line between rows starts at the depth the task would land at, with a
     // dot there, so the end of a child list and the next task further out
     // look different.
-    let line = |y: f32, at_depth: usize| {
+    let marker = &mut state.drop_marker;
+    let mut line = |y: f32, at_depth: usize| {
         let left = rect.left() + (at_depth + 1) as f32 * BAR_STEP;
-        ui.painter().circle_filled(egui::pos2(left, y), 3.5, stroke.color);
-        ui.painter().hline(left..=rect.right(), y, stroke);
+        marker.push(egui::Shape::circle_filled(egui::pos2(left, y), 3.5, stroke.color));
+        marker.push(egui::Shape::hline(left..=rect.right(), y, stroke));
     };
     match spot {
         DropSpot::Before => line(rect.top() - ui.spacing().item_spacing.y / 2.0, depth),
         DropSpot::After if open_children => line(rect.bottom() + ui.spacing().item_spacing.y / 2.0, depth + 1),
         DropSpot::After => line(rect.bottom() + ui.spacing().item_spacing.y / 2.0, depth),
-        DropSpot::Onto => {
-            ui.painter().rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
-        }
+        DropSpot::Onto => marker.push(egui::Shape::rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside)),
     }
     if !ui.input(|i| i.pointer.any_released()) {
         return;
@@ -3092,8 +3096,23 @@ mod tests {
         frames: Vec<Vec<egui::Event>>,
         modifiers: egui::Modifiers,
     ) -> (Vec<ObjectiveOp>, Vec<(String, String)>) {
+        run_painted(ctx, tag, state, frames, modifiers).0
+    }
+
+    /// The objective edits and the plain field edits a run queued.
+    type Queued = (Vec<ObjectiveOp>, Vec<(String, String)>);
+
+    /// As [`run_in`], also returning what the last frame painted.
+    fn run_painted(
+        ctx: &egui::Context,
+        tag: &TagFile,
+        state: &mut ObjectivesViewState,
+        frames: Vec<Vec<egui::Event>>,
+        modifiers: egui::Modifiers,
+    ) -> (Queued, Vec<egui::epaint::ClippedShape>) {
         let mut ops = Vec::new();
         let mut pending = Vec::new();
+        let mut painted = Vec::new();
         with_test_edit_context(|edit| {
             edit.group_tag = SCENARIO_GROUP;
             edit.game = Some(GameId::HaloReach);
@@ -3105,14 +3124,15 @@ mod tests {
                     events: std::iter::once(egui::Event::ModifiersChanged(modifiers)).chain(events).collect(),
                     ..Default::default()
                 };
-                let _ = crate::app::run_ui_test(ctx, input, |ui| {
+                painted = crate::app::run_ui_test(ctx, input, |ui| {
                     egui::CentralPanel::default().show(ui, |ui| draw_objectives_page(ui, tag, state, edit));
-                });
+                })
+                .shapes;
             }
             ops = edit.ops.objective_ops.clone();
             pending = edit.ops.pending.iter().map(|p| (p.path.clone(), p.input.clone())).collect();
         });
-        (ops, pending)
+        ((ops, pending), painted)
     }
 
     /// Scrolled across, the header moves with the rows, so each column's
@@ -3610,6 +3630,48 @@ mod tests {
             ops.last().map(|op| op.edit.clone()),
             Some(ObjectiveEdit::DropBetween { task: 1, parent: None, at: 0 })
         );
+    }
+
+    /// The line showing where a dragged task would land between two rows
+    /// is painted after both, so the lower row's fill never covers half of
+    /// it, whichever row's edge the pointer is over.
+    #[test]
+    fn the_drop_line_between_rows_is_never_covered() {
+        let Some(tag) = m10() else { return };
+        let mut state = page_on_airsupport_cov();
+        run(&tag, &mut state, vec![Vec::new(); 2]);
+        // meadow_start, held over the bottom of gate_banshees's row (2) and
+        // then the top of tasks_4's (4, banded, so filled): the same gap.
+        let from = rects(&state, 1).1.center();
+        let (upper, lower) = (rects(&state, 2).0, rects(&state, 4).0);
+        assert_eq!(upper.bottom(), lower.top(), "rows touch");
+        for (what, to) in [("the upper row's bottom", upper.bottom() - 2.0), ("the lower row's top", lower.top() + 2.0)] {
+            let mut frames = drag(from, egui::pos2(upper.center().x, to));
+            // Held there, not let go.
+            frames.truncate(frames.len() - 2);
+            frames.push(Vec::new());
+            let (_, painted) = run_painted(&egui::Context::default(), &tag, &mut state, frames, egui::Modifiers::NONE);
+            let is_line = |shape: &egui::Shape| match shape {
+                egui::Shape::LineSegment { points, stroke } => (points[0].y - upper.bottom()).abs() < 1.0 && stroke.width == 2.0,
+                _ => false,
+            };
+            let at = painted.iter().rposition(|clipped| is_line(&clipped.shape)).unwrap_or_else(|| panic!("{what}: no line"));
+            let egui::Shape::LineSegment { points, .. } = painted[at].shape else { unreachable!() };
+            // As much of it as shows: it runs on under the table's edge.
+            let clip = painted[at].clip_rect;
+            let across = points[0].x.min(points[1].x).max(clip.left())..=points[0].x.max(points[1].x).min(clip.right());
+            let covering = painted[at + 1..].iter().find(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => {
+                    rect.fill.a() > 0
+                        && rect.rect.top() <= upper.bottom()
+                        && rect.rect.bottom() > upper.bottom() + 0.5
+                        && rect.rect.left() < *across.end()
+                        && rect.rect.right() > *across.start()
+                }
+                _ => false,
+            });
+            assert!(covering.is_none(), "{what}: painted over by {covering:?}");
+        }
     }
 
     fn click(pos: egui::Pos2) -> Vec<Vec<egui::Event>> {
