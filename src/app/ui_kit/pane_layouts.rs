@@ -19,8 +19,10 @@ use eframe::egui::Ui;
 use serde_json::{Value, json};
 
 use super::ButtonIcon;
-use super::button_icons::{close_menu, icon_dropdown_button, fixed_width_icon_text_menu_button, selectable_icon_text_button};
-use super::style::{subtle_dark, text_dark};
+use super::button_icons::{
+    button_icon_image, chevron_room, close_menu, fixed_width_icon_text_menu_button, icon_dropdown_button, icon_text_button, menu_config,
+};
+use super::style::{BUTTON_HEIGHT, BUTTON_ICON_SIZE, subtle_dark, text_dark};
 
 /// The menu row along a preview page's top, over its panes, which opens
 /// with the Layout menu.
@@ -430,6 +432,78 @@ struct Naming {
     renaming: Option<String>,
     text: String,
     open: bool,
+    /// Just opened: its field takes the keyboard.
+    focus: bool,
+}
+
+/// Where the "…" button of the layout called `name` was last drawn, for a
+/// test to press it.
+#[cfg(test)]
+pub(in crate::app) fn more_button_id(name: &str) -> egui::Id {
+    egui::Id::unique(("layout_more", name))
+}
+
+/// What a layout's "…" menu asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowAction {
+    SetDefault,
+    Rename,
+    Delete,
+}
+
+/// A layout's row in the Layout menu: its icon and name, the default's
+/// marked at the right in hint text, and while hovered (or while it is
+/// open) a "…" button there with Set as Default and, when `editable`,
+/// Rename and Delete.
+fn layout_row(ui: &mut Ui, icon: ButtonIcon, name: &str, picked: bool, default: bool, editable: bool) -> (egui::Response, Option<RowAction>) {
+    // Room at the row's right for the "…" button, kept whether it shows or
+    // not, so the default mark never moves.
+    let more = BUTTON_HEIGHT;
+    let image = button_icon_image(ui, icon, text_dark(), BUTTON_ICON_SIZE);
+    let hint = egui::RichText::new(if default { "default" } else { "" }).color(subtle_dark());
+    let button = egui::Button::image_and_text(image, name)
+        .selected(picked)
+        .frame_when_inactive(picked)
+        .frame(true)
+        .right_text((hint, chevron_room(more)))
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .min_size(egui::vec2(0.0, BUTTON_HEIGHT));
+    let response = ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| ui.add(button)).inner;
+    let open_id = response.id.with("more open");
+    let was_open = ui.ctx().data(|data| data.get_temp::<bool>(open_id)).unwrap_or(false);
+    let mut action = None;
+    let mut open = false;
+    if was_open || ui.rect_contains_pointer(response.rect) {
+        let rect = egui::Rect::from_min_size(egui::pos2(response.rect.right() - more, response.rect.top()), egui::Vec2::splat(BUTTON_HEIGHT));
+        // An icon paints no text for a test to find it by.
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| data.insert_temp(more_button_id(name), rect));
+        let dots = egui::Button::image(button_icon_image(ui, ButtonIcon::Other, text_dark(), BUTTON_ICON_SIZE)).frame_when_inactive(false);
+        open = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                egui::containers::menu::SubMenuButton::from_button(dots).config(menu_config()).ui(ui, |ui| {
+                    if icon_text_button(ui, ButtonIcon::Pin, "Set as Default", !default)
+                        .on_hover_text("New tabs of this kind open on it.")
+                        .clicked()
+                    {
+                        action = Some(RowAction::SetDefault);
+                    }
+                    if editable {
+                        if icon_text_button(ui, ButtonIcon::Rename, "Rename\u{2026}", true).clicked() {
+                            action = Some(RowAction::Rename);
+                        }
+                        if icon_text_button(ui, ButtonIcon::Garbage, "Delete", true).clicked() {
+                            action = Some(RowAction::Delete);
+                        }
+                    }
+                })
+            })
+            .inner
+            .1
+            .is_some();
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(open_id, open));
+    (response, action)
 }
 
 /// How wide the Layout menu's button is: room for a name of a few words
@@ -471,41 +545,55 @@ pub(in crate::app) fn draw_layout_menu(ui: &mut Ui, page: &LayoutPage<'_>, pick:
         }
     };
     let response = menu(ui, &mut |ui| {
-        ui.set_min_width(220.0);
+        // As wide as the button; the icon alone, on a narrow page, has a
+        // menu that wide too.
+        if compact {
+            ui.set_min_width(LAYOUT_BUTTON_WIDTH);
+        }
         // Read while the menu is open only.
         let held = with_library(&ctx, |library| library.layouts.of(page.kind).clone());
-        let choice = |ui: &mut Ui, name: &str, sides, picked: bool, default: bool| {
-            let text = if default { format!("{name}  (default)") } else { name.to_owned() };
-            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                selectable_icon_text_button(ui, icon(sides), text, picked)
-            })
-            .inner
-        };
-        if choice(ui, STANDARD, standard, pick.name.is_none(), held.default.is_none())
-            .on_hover_text("Every tab where it starts.")
-            .clicked()
-        {
+        let mut naming = ctx.data(|data| data.get_temp::<Naming>(naming_id)).unwrap_or_default();
+        let (row, action) = layout_row(ui, icon(standard), STANDARD, pick.name.is_none(), held.default.is_none(), false);
+        if row.on_hover_text("Every tab where it starts.").clicked() {
             pick.name = None;
             pick.capture = true;
             change = Some(LayoutChange::Standard);
             close_menu(ui);
         }
+        if action == Some(RowAction::SetDefault) {
+            edit = Some(Box::new(|held| held.default = None));
+        }
         for layout in &held.layouts {
-            let picked = pick.name.as_deref() == Some(layout.name.as_str());
-            if choice(ui, &layout.name, layout.arrangement.sides(), picked, held.default.as_deref() == Some(layout.name.as_str())).clicked() {
-                pick.name = Some(layout.name.clone());
+            let name = layout.name.clone();
+            let picked = pick.name.as_deref() == Some(name.as_str());
+            let default = held.default.as_deref() == Some(name.as_str());
+            let (row, action) = layout_row(ui, icon(layout.arrangement.sides()), &name, picked, default, true);
+            if row.clicked() {
+                pick.name = Some(name.clone());
                 pick.capture = true;
                 change = Some(LayoutChange::Apply(layout.arrangement.clone()));
                 close_menu(ui);
             }
+            match action {
+                Some(RowAction::SetDefault) => edit = Some(Box::new(move |held| held.default = Some(name))),
+                Some(RowAction::Rename) => naming = Naming { renaming: Some(name.clone()), text: name, open: true, focus: true },
+                Some(RowAction::Delete) => {
+                    if picked {
+                        pick.name = None;
+                        pick.applied = None;
+                    }
+                    edit = Some(Box::new(move |held| held.delete(&name)));
+                    close_menu(ui);
+                }
+                None => {}
+            }
         }
-        let mut naming = ctx.data(|data| data.get_temp::<Naming>(naming_id)).unwrap_or_default();
+        // The layouts, then what to do with them.
+        ui.separator();
         // Once rearranged: keep it in the layout shown, or as a new one.
         if changed {
-            ui.separator();
             let current = pick.name.clone();
-            if ui
-                .add_enabled(current.is_some(), egui::Button::new("Save Current Layout"))
+            if icon_text_button(ui, ButtonIcon::Save, "Save Current Layout", current.is_some())
                 .on_hover_text("Keep the panes as they are now in the layout shown.")
                 .on_disabled_hover_text("Standard stays as it is: save the panes as a new layout.")
                 .clicked()
@@ -516,38 +604,20 @@ pub(in crate::app) fn draw_layout_menu(ui: &mut Ui, page: &LayoutPage<'_>, pick:
                 edit = Some(Box::new(move |held| held.save(&name, arrangement)));
                 close_menu(ui);
             }
-            if ui.button("Save as New Layout\u{2026}").on_hover_text("Name the panes as they are now as a layout of their own.").clicked() {
-                naming = Naming { renaming: None, text: String::new(), open: true };
-            }
         }
-        ui.separator();
-        let is_default = held.default == pick.name;
-        if ui
-            .add_enabled(!is_default, egui::Button::new("Set as Default"))
-            .on_hover_text("New tabs of this kind open on it.")
+        if icon_text_button(ui, ButtonIcon::Add, "Save as New Layout\u{2026}", true)
+            .on_hover_text("Name the panes as they are now as a layout of their own.")
             .clicked()
         {
-            let name = pick.name.clone();
-            edit = Some(Box::new(move |held| held.default = name));
-            close_menu(ui);
-        }
-        if let Some(name) = pick.name.clone() {
-            if ui.button("Rename\u{2026}").clicked() {
-                naming = Naming { renaming: Some(name.clone()), text: name.clone(), open: true };
-            }
-            if ui.button(format!("Delete \u{201c}{name}\u{201d}")).clicked() {
-                pick.name = None;
-                pick.applied = None;
-                edit = Some(Box::new(move |held| held.delete(&name)));
-                close_menu(ui);
-            }
+            naming = Naming { renaming: None, text: String::new(), open: true, focus: true };
         }
         if naming.open {
             ui.separator();
             ui.label(egui::RichText::new(if naming.renaming.is_some() { "New name" } else { "Name" }).color(subtle_dark()).small());
-            let field = ui.add(egui::TextEdit::singleline(&mut naming.text).desired_width(200.0).hint_text("Layout name"));
-            if !field.has_focus() && naming.text.is_empty() {
+            let field = ui.add(egui::TextEdit::singleline(&mut naming.text).desired_width(ui.available_width()).hint_text("Layout name"));
+            if naming.focus || (!field.has_focus() && naming.text.is_empty()) {
                 field.request_focus();
+                naming.focus = false;
             }
             let name = naming.text.trim().to_owned();
             let clash = held.find(&name).is_some() && naming.renaming.as_deref() != Some(name.as_str());

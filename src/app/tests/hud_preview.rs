@@ -307,7 +307,8 @@ fn a_saved_layout_switches_back_and_opens_new_pages() {
     assert!(shows(&page, "Tuning"), "the menu names it: {:?}", page.h.painted);
 
     page.h.click("Tuning", 0);
-    page.h.click("Standard  (default)", 0);
+    assert!(shows(&page, "default"), "Standard marked the default at its right: {:?}", page.h.painted);
+    page.h.click("Standard", 0);
     page.h.idle(4);
     assert!(!both(&page), "Standard: one pane");
     page.h.click("Standard", 0);
@@ -316,7 +317,15 @@ fn a_saved_layout_switches_back_and_opens_new_pages() {
     assert!(both(&page), "Tuning again: {:?}", page.h.painted);
     assert!(!shows(&page, "Tuning \u{2022}"), "as saved");
 
+    // Set as Default is in the layout's own "…" menu, shown while its row
+    // is hovered.
     page.h.click("Tuning", 0);
+    let row = page.h.painted_rects.iter().filter(|(text, _)| text == "Tuning").nth(1).map(|(_, rect)| *rect).expect("Tuning's row");
+    page.h.frame(vec![egui::Event::PointerMoved(row.center())]);
+    page.h.frame(Vec::new());
+    let more = page.h.ctx.data(|data| data.get_temp::<egui::Rect>(crate::app::ui_kit::pane_layouts::more_button_id("Tuning"))).expect("its \u{2026} button");
+    page.h.click_at(more.center());
+    page.h.idle(2);
     page.h.click("Set as Default", 0);
     page.h.idle(4);
     assert_eq!(page.h.app.model.prefs.preview_layouts.of(LayoutKind::Hud).default.as_deref(), Some("Tuning"));
@@ -325,6 +334,29 @@ fn a_saved_layout_switches_back_and_opens_new_pages() {
     page.settle();
     page.h.idle(4);
     assert!(both(&page), "the default: {:?}", page.h.painted);
+
+    // Its "…" menu renames it, the name field opening under the list,
+    // and deletes it.
+    let more = |page: &mut Page| {
+        page.h.click("Tuning", 0);
+        let row = page.h.painted_rects.iter().filter(|(text, _)| text == "Tuning").nth(1).map(|(_, rect)| *rect).expect("Tuning's row");
+        page.h.frame(vec![egui::Event::PointerMoved(row.center())]);
+        page.h.frame(Vec::new());
+        let at = page.h.ctx.data(|data| data.get_temp::<egui::Rect>(crate::app::ui_kit::pane_layouts::more_button_id("Tuning"))).expect("its \u{2026} button");
+        page.h.click_at(at.center());
+        page.h.idle(2);
+    };
+    more(&mut page);
+    page.h.click("Rename\u{2026}", 0);
+    page.h.idle(2);
+    assert!(shows(&page, "New name"), "renaming: {:?}", page.h.painted);
+    page.h.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    page.h.idle(2);
+    more(&mut page);
+    page.h.click("Delete", 0);
+    page.h.idle(4);
+    let kept = page.h.app.model.prefs.preview_layouts.of(LayoutKind::Hud);
+    assert!(kept.layouts.is_empty() && kept.default.is_none(), "deleted, and no longer the default");
 }
 
 /// The Materials card on "None" counts only its own documents: a HUD tag
