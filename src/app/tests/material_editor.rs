@@ -52,8 +52,14 @@ fn clicking_the_sidebars_strip_changes_folds_and_opens_it() {
     assert!(shows(&h, "Materials") && !shows(&h, "Permutations"), "{:?}", h.painted);
     h.click_rail("Hide the sidebar");
     assert!(folded(&h) && !shows(&h, "Materials"), "{:?}", h.painted);
+    // Folded, a tab slides out over the view, and the side stays folded.
     h.click_rail("Permutations");
-    assert!(!folded(&h) && shows(&h, "Permutations"), "{:?}", h.painted);
+    h.idle(30);
+    assert!(folded(&h) && shows(&h, "Permutations"), "{:?}", h.painted);
+    // The fold button opens the side for good, on the tab that was out.
+    h.click_rail("Show the sidebar");
+    h.idle(30);
+    assert!(!folded(&h) && shows(&h, "Permutations") && !shows(&h, "Materials"), "{:?}", h.painted);
 }
 
 /// A setup tab dragged to the viewport's left edge gets a side of its own
@@ -96,7 +102,10 @@ fn a_setup_tab_drags_to_a_left_side_and_back() {
     h.idle(30);
     assert!(folded(&h, Side::Left) && !folded(&h, Side::Right));
     assert!(!editing(&h), "put away with its side");
-    h.click_rail("Materials");
+    // Its fold button opens it again (a tab on its strip would only slide
+    // out over the view).
+    h.click_at(egui::pos2(tab(&h, "Materials").x, materials.center().y - 2.0));
+    h.idle(30);
     assert!(!folded(&h, Side::Left) && editing(&h), "opened again");
 
     let at = tab(&h, "Materials");

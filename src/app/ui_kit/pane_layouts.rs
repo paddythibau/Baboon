@@ -19,7 +19,7 @@ use eframe::egui::Ui;
 use serde_json::{Value, json};
 
 use super::ButtonIcon;
-use super::button_icons::{close_menu, icon_dropdown_button, icon_text_dropdown_button, selectable_icon_text_button};
+use super::button_icons::{close_menu, icon_dropdown_button, fixed_width_icon_text_menu_button, selectable_icon_text_button};
 use super::style::{subtle_dark, text_dark};
 
 /// The menu row along a preview page's top, over its panes, which opens
@@ -53,6 +53,22 @@ pub(in crate::app) enum LayoutKind {
 }
 
 impl LayoutKind {
+    /// Whether the page has a row along its bottom: the Model Preview's
+    /// Animation Player.
+    fn has_bottom_row(self) -> bool {
+        self == Self::Model
+    }
+
+    /// Its sides as Standard has them, every tab at home, before Standard
+    /// was ever laid out to read them from.
+    fn standard_sides(self) -> [SideShape; 2] {
+        let open = SideShape::Open { split: false };
+        match self {
+            Self::Level | Self::Hud => [open, open],
+            Self::Model | Self::Bitmap => [SideShape::None, open],
+        }
+    }
+
     const ALL: [Self; 4] = [Self::Level, Self::Model, Self::Hud, Self::Bitmap];
 
     fn key(self) -> &'static str {
@@ -87,6 +103,107 @@ pub(in crate::app) struct Arrangement {
     pub(in crate::app) columns: [SavedColumn; 2],
     /// Cards the page hides (the level view's), sorted.
     pub(in crate::app) hidden: Vec<String>,
+}
+
+/// One side of a layout as its icon draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::app) enum SideShape {
+    /// No panes there.
+    None,
+    /// Open, `split` when it stacks more than one pane.
+    Open { split: bool },
+    /// Folded to its strips.
+    Folded { split: bool },
+}
+
+impl SideShape {
+    /// A side with `panes` panes that have tabs, folded or not.
+    pub(in crate::app) fn of(panes: usize, folded: bool) -> Self {
+        let split = panes > 1;
+        match (panes, folded) {
+            (0, _) => Self::None,
+            (_, true) => Self::Folded { split },
+            (_, false) => Self::Open { split },
+        }
+    }
+}
+
+/// A layout as the Layout menu's icon draws it: its sides, `[left, right]`,
+/// and whether the page has a row along the bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::app) struct LayoutShape {
+    pub(in crate::app) sides: [SideShape; 2],
+    pub(in crate::app) bottom: bool,
+}
+
+impl LayoutShape {
+    /// The icon, in a 16 × 16 box, inked in `currentColor`: the picture's
+    /// frame, a folded side as a line of its own a pixel outside it, an
+    /// open side as a column inside it, a split side halved, and the
+    /// bottom row under them. Lines sit on half pixels, so each is one
+    /// pixel wide.
+    pub(in crate::app) fn svg(self) -> String {
+        let [left_side, right_side] = self.sides;
+        let (top, bottom) = (2.0_f32, 14.0_f32);
+        // The frame's edges, in from the folded strips.
+        let mut left = 1.5_f32;
+        let mut right = 14.5_f32;
+        let mut path = String::new();
+        use std::fmt::Write as _;
+        let strip = |path: &mut String, x: f32, split: bool| {
+            // Split, broken by a pixel's gap halfway down.
+            if split {
+                let _ = write!(path, "M{x} {top}V7M{x} 8V{bottom}");
+            } else {
+                let _ = write!(path, "M{x} {top}V{bottom}");
+            }
+        };
+        if let SideShape::Folded { split } = left_side {
+            strip(&mut path, left, split);
+            left += 2.0;
+        }
+        if let SideShape::Folded { split } = right_side {
+            strip(&mut path, right, split);
+            right -= 2.0;
+        }
+        // The open sides' columns stop at the bottom row's line.
+        let floor = if self.bottom { 10.0 } else { 13.0 };
+        if self.bottom {
+            let _ = write!(path, "M{} 10.5H{}", left + 0.5, right - 0.5);
+        }
+        // A split's line on the middle row of the column's inside.
+        let rows = floor as i32 - 3;
+        let middle = 3.0 + ((rows - 1) / 2) as f32 + 0.5;
+        if let SideShape::Open { split } = left_side {
+            let x = left + 3.0;
+            let _ = write!(path, "M{x} 3V{floor}");
+            if split {
+                let _ = write!(path, "M{} {middle}H{x}", left + 0.5);
+            }
+        }
+        if let SideShape::Open { split } = right_side {
+            let x = right - 3.0;
+            let _ = write!(path, "M{x} 3V{floor}");
+            if split {
+                let _ = write!(path, "M{x} {middle}H{}", right - 0.5);
+            }
+        }
+        let width = right - left;
+        let lines = if path.is_empty() { String::new() } else { format!("<path d=\"{path}\" stroke=\"currentColor\"/>") };
+        format!(
+            "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\
+             <rect x=\"{left}\" y=\"2.5\" width=\"{width}\" height=\"11\" rx=\"1.5\" stroke=\"currentColor\"/>{lines}</svg>"
+        )
+    }
+}
+
+impl Arrangement {
+    /// Its sides, as its icon draws them.
+    fn sides(&self) -> [SideShape; 2] {
+        self.columns.each_ref().map(|column| {
+            SideShape::of(column.panes.iter().filter(|pane| !pane.tabs.is_empty()).count(), column.folded == Some(true))
+        })
+    }
 }
 
 /// A layout the user saved.
@@ -302,6 +419,8 @@ pub(in crate::app) struct LayoutPage<'a> {
     pub(in crate::app) matches: &'a dyn Fn(&Arrangement) -> bool,
     /// The panes as they are, to save.
     pub(in crate::app) now: &'a dyn Fn() -> Arrangement,
+    /// The sides as they are, for the menu's icon.
+    pub(in crate::app) sides: [SideShape; 2],
 }
 
 /// A name being typed in the menu.
@@ -312,6 +431,10 @@ struct Naming {
     text: String,
     open: bool,
 }
+
+/// How wide the Layout menu's button is: room for a name of a few words
+/// and its changed mark; longer ones are cut short.
+const LAYOUT_BUTTON_WIDTH: f32 = 160.0;
 
 /// The Layout menu: which layout shows (marked • once changed), the saved
 /// ones to switch to, and Save, Save As, Set as Default, Rename and Delete.
@@ -333,11 +456,16 @@ pub(in crate::app) fn draw_layout_menu(ui: &mut Ui, page: &LayoutPage<'_>, pick:
     let mut change = None;
     let mut edit: Option<LayoutEdit> = None;
     let tip = format!("Layout: {shown}{}", if changed { " (changed)" } else { "" });
+    // Each layout's icon draws its own arrangement.
+    let icon = |sides| ButtonIcon::Layout(LayoutShape { sides, bottom: page.kind.has_bottom_row() });
+    let standard = pick.name.is_none().then_some(pick.applied.as_ref()).flatten().map_or(page.kind.standard_sides(), Arrangement::sides);
     let menu = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
         if compact {
-            icon_dropdown_button(ui, ButtonIcon::WindowMode, &tip, add)
+            icon_dropdown_button(ui, icon(page.sides), &tip, add)
         } else {
-            let response = icon_text_dropdown_button(ui, ButtonIcon::WindowMode, &label, add);
+            // As wide whatever the layout's name, and whether it has
+            // changed, so the buttons beside it never move.
+            let response = fixed_width_icon_text_menu_button(ui, icon(page.sides), &label, LAYOUT_BUTTON_WIDTH, add);
             let hover = response.response.on_hover_text(&tip);
             egui::InnerResponse::new(response.inner, hover)
         }
@@ -346,14 +474,14 @@ pub(in crate::app) fn draw_layout_menu(ui: &mut Ui, page: &LayoutPage<'_>, pick:
         ui.set_min_width(220.0);
         // Read while the menu is open only.
         let held = with_library(&ctx, |library| library.layouts.of(page.kind).clone());
-        let choice = |ui: &mut Ui, name: &str, picked: bool, default: bool| {
+        let choice = |ui: &mut Ui, name: &str, sides, picked: bool, default: bool| {
             let text = if default { format!("{name}  (default)") } else { name.to_owned() };
             ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                selectable_icon_text_button(ui, ButtonIcon::WindowMode, text, picked)
+                selectable_icon_text_button(ui, icon(sides), text, picked)
             })
             .inner
         };
-        if choice(ui, STANDARD, pick.name.is_none(), held.default.is_none())
+        if choice(ui, STANDARD, standard, pick.name.is_none(), held.default.is_none())
             .on_hover_text("Every tab where it starts.")
             .clicked()
         {
@@ -364,7 +492,7 @@ pub(in crate::app) fn draw_layout_menu(ui: &mut Ui, page: &LayoutPage<'_>, pick:
         }
         for layout in &held.layouts {
             let picked = pick.name.as_deref() == Some(layout.name.as_str());
-            if choice(ui, &layout.name, picked, held.default.as_deref() == Some(layout.name.as_str())).clicked() {
+            if choice(ui, &layout.name, layout.arrangement.sides(), picked, held.default.as_deref() == Some(layout.name.as_str())).clicked() {
                 pick.name = Some(layout.name.clone());
                 pick.capture = true;
                 change = Some(LayoutChange::Apply(layout.arrangement.clone()));
@@ -480,6 +608,51 @@ mod tests {
             columns: [SavedColumn::default(), SavedColumn { width, folded: Some(true), panes: vec![pane] }],
             hidden: vec!["log".into()],
         }
+    }
+
+    /// Every layout's icon draws, each one different; with
+    /// `BABOON_ICON_SHEET` naming a PNG, they are drawn there for a person
+    /// to look at, a row per bottom row, eight times their size.
+    #[test]
+    fn every_layout_draws_an_icon_of_its_own() {
+        let sides = [
+            SideShape::None,
+            SideShape::Open { split: false },
+            SideShape::Open { split: true },
+            SideShape::Folded { split: false },
+            SideShape::Folded { split: true },
+        ];
+        let shapes: Vec<LayoutShape> = [false, true]
+            .into_iter()
+            .flat_map(|bottom| sides.into_iter().flat_map(move |left| sides.into_iter().map(move |right| LayoutShape { sides: [left, right], bottom })))
+            .collect();
+        let mut drawn = Vec::new();
+        for shape in &shapes {
+            let image = crate::app::ui_kit::icon_cache::rasterize(shape.svg().as_bytes(), [16, 16]).unwrap_or_else(|error| panic!("{shape:?}: {error}"));
+            assert!(image.pixels().iter().any(|pixel| pixel.a() > 0), "{shape:?} draws");
+            assert!(!drawn.iter().any(|other: &Vec<egui::Color32>| other.as_slice() == image.pixels()), "{shape:?} looks like another");
+            drawn.push(image.pixels().to_vec());
+        }
+        let Some(path) = std::env::var_os("BABOON_ICON_SHEET") else { return };
+        let (scale, cell) = (8_u32, 20_u32);
+        let columns = (sides.len() * sides.len()) as u32;
+        let mut sheet = image::RgbaImage::from_pixel(columns * cell * scale, 2 * cell * scale, image::Rgba([30, 30, 30, 255]));
+        for (at, pixels) in drawn.iter().enumerate() {
+            let (column, row) = (at as u32 % columns, at as u32 / columns);
+            for (index, pixel) in pixels.iter().enumerate() {
+                let (x, y) = (index as u32 % 16, index as u32 / 16);
+                let a = u32::from(pixel.a());
+                let value = (30 + (225 * a) / 255) as u8;
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = (column * cell + 2 + x) * scale + dx;
+                        let py = (row * cell + 2 + y) * scale + dy;
+                        sheet.put_pixel(px, py, image::Rgba([value, value, value, 255]));
+                    }
+                }
+            }
+        }
+        sheet.save(path).expect("the sheet saves");
     }
 
     #[test]

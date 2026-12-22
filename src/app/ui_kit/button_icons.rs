@@ -160,8 +160,9 @@ pub(in crate::app) enum ButtonIcon {
     Objectives,
     NewTag,
     TableView,
-    /// A window: the Layout menu.
-    WindowMode,
+    /// The Layout menu's: a layout's panes round the picture, drawn from
+    /// its shape.
+    Layout(super::pane_layouts::LayoutShape),
     Bitmap,
     View,
     Shading,
@@ -294,7 +295,8 @@ pub(in crate::app) fn button_icon_svg(icon: ButtonIcon) -> &'static str {
         ButtonIcon::Objectives => include_root_str!("assets/tag icons/Objectives.svg"),
         ButtonIcon::NewTag => include_root_str!("assets/Button Icons/New Tag.svg"),
         ButtonIcon::TableView => include_root_str!("assets/Button Icons/Table View.svg"),
-        ButtonIcon::WindowMode => include_root_str!("assets/Button Icons/Window Mode.svg"),
+        // Drawn from its shape (`recolored_icon_svg`): the bare frame here.
+        ButtonIcon::Layout(_) => LAYOUT_FRAME_SVG,
         ButtonIcon::View => include_root_str!("assets/Button Icons/View.svg"),
         ButtonIcon::Shading => include_root_str!("assets/Button Icons/shading.svg"),
         ButtonIcon::Bitmap => {
@@ -545,8 +547,14 @@ fn hex_colors(svg: &str) -> Vec<&str> {
     colors
 }
 
+/// The Layout icon with no sides: the picture's frame alone.
+const LAYOUT_FRAME_SVG: &str = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"1.5\" y=\"2.5\" width=\"13\" height=\"11\" rx=\"1.5\" stroke=\"currentColor\"/></svg>";
+
 /// `icon` with its ink in `color`, its own accent colours kept.
 fn recolored_icon_svg(icon: ButtonIcon, color: Color32) -> String {
+    if let ButtonIcon::Layout(shape) = icon {
+        return shape.svg().replace("currentColor", &svg_color(color));
+    }
     if matches!(
         icon,
         ButtonIcon::ChangeAdded

@@ -2678,7 +2678,7 @@ mod tests {
             state.show_tab(sidebar::REGISTRY, Some(GameId::Halo3), sidebar::CardId::LOG.0, f32::INFINITY);
         });
         rig.pass(Vec::new());
-        let content = crate::app::ui_kit::dock::tab_content_rect(side.rect);
+        let content = crate::app::ui_kit::dock::tab_content_rect_at(side.rect, crate::app::ui_kit::dock::RailEdge::Left);
         let side = egui::Rect::from_min_max(content.min + egui::vec2(0.0, 56.0), content.max);
         let before = rig.pass(Vec::new());
         let (text, _) = first_text_in(&before.output, side).expect("the card paints text");

@@ -619,7 +619,7 @@ pub(in crate::app) fn draw_sequence_panes(
     preview.layout_pick.settle(|| panes.save(Vec::new()));
     draw_in_menu_strip(ui, menus, "bitmap_preview_menus", |ui| {
         let panes = &preview.panes;
-        let page = LayoutPage { kind: LayoutKind::Bitmap, matches: &|saved| panes.matches(saved), now: &|| panes.save(Vec::new()) };
+        let page = LayoutPage { kind: LayoutKind::Bitmap, matches: &|saved| panes.matches(saved), now: &|| panes.save(Vec::new()), sides: panes.side_shapes() };
         if let Some(change) = draw_layout_menu(ui, &page, &mut preview.layout_pick, false) {
             preview.pending_layout = Some(change);
             ui.ctx().request_repaint();

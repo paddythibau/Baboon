@@ -710,17 +710,20 @@ fn app_shots_of_the_model_preview() {
         }
         h.shoot(&dir.join(format!("model_{theme}_dragged.png")));
     }
-    let Ok(click) = std::env::var("BABOON_SHOT_CLICK") else {
+    let Ok(clicks) = std::env::var("BABOON_SHOT_CLICK") else {
         return;
     };
-    let (x, y) = click.split_once(',').expect("x,y");
-    let target = egui::pos2(x.trim().parse().unwrap(), y.trim().parse().unwrap());
-    h.frame(vec![pointer_at(target)]);
-    h.frame(vec![primary(target, true)]);
-    h.frame(vec![primary(target, false)]);
-    for _ in 0..20 {
-        h.frame(Vec::new());
-        std::thread::sleep(Duration::from_millis(10));
+    // `x,y`, or several split by `;`, each let settle.
+    for click in clicks.split(';') {
+        let (x, y) = click.split_once(',').expect("x,y");
+        let target = egui::pos2(x.trim().parse().unwrap(), y.trim().parse().unwrap());
+        h.frame(vec![pointer_at(target)]);
+        h.frame(vec![primary(target, true)]);
+        h.frame(vec![primary(target, false)]);
+        for _ in 0..30 {
+            h.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     h.shoot(&dir.join(format!("model_{theme}_clicked.png")));
 }

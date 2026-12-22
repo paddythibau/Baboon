@@ -718,7 +718,7 @@ pub(in crate::app::model_preview) fn draw_preview_header(
 /// ([`draw_setup_panes`]).
 fn draw_layout_picker(ui: &mut Ui, state: &mut ModelPreviewState, compact: bool) {
     let grid = &state.setup_grid;
-    let page = LayoutPage { kind: LayoutKind::Model, matches: &|saved| grid.matches(saved), now: &|| grid.save(Vec::new()) };
+    let page = LayoutPage { kind: LayoutKind::Model, matches: &|saved| grid.matches(saved), now: &|| grid.save(Vec::new()), sides: grid.side_shapes() };
     if let Some(change) = draw_layout_menu(ui, &page, &mut state.layout_pick, compact) {
         state.pending_layout = Some(change);
     }

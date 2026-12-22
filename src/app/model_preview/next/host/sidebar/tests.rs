@@ -534,15 +534,23 @@ fn the_fold_button_collapses_every_pane_stacked_on_its_side() {
     let output = h.settle("a", H3, registry, WIDE);
     assert!(painted(&output, "left body") && painted(&output, "alpha body"), "two panes of one tab on the left");
     let (_, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
-    let button = left(&layout).rect.min + egui::vec2(TAB_RAIL_WIDTH * 0.5, 20.0);
+    // Its strip runs down its inner edge, toward the picture.
+    let button = left(&layout).rect.right_top() + egui::vec2(-TAB_RAIL_WIDTH * 0.5, 20.0);
     h.click("a", H3, registry, WIDE, button);
     let output = h.settle("a", H3, registry, WIDE);
     assert!(!painted(&output, "left body") && !painted(&output, "alpha body"), "both collapsed");
     assert!(painted(&output, "beta body"), "the other side stays");
     let (_, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
     assert_eq!(left(&layout).rect.width(), TAB_RAIL_WIDTH);
-    // A tab in the lower strip opens the whole side again.
+    // A tab in the lower strip slides out over the view alone, the side
+    // still folded.
     h.click("a", H3, registry, WIDE, left(&layout).panes[1].tab_rect(0).center());
+    let output = h.settle("a", H3, registry, WIDE);
+    assert!(painted(&output, "alpha body") && !painted(&output, "left body"), "alpha slid out");
+    let (_, _, layout) = h.frame("a", H3, registry, WIDE, Vec::new());
+    assert_eq!(left(&layout).rect.width(), TAB_RAIL_WIDTH);
+    // The folded strip's fold button opens the whole side again.
+    h.click("a", H3, registry, WIDE, left(&layout).rect.min + egui::vec2(TAB_RAIL_WIDTH * 0.5, 20.0));
     let output = h.settle("a", H3, registry, WIDE);
     assert!(painted(&output, "left body") && painted(&output, "alpha body"), "both back");
 }

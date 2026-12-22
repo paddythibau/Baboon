@@ -1523,7 +1523,7 @@ fn draw_page(ui: &mut Ui, state: &mut HudPreviewState) {
     // The menu row: for now the Layout menu alone.
     draw_in_menu_strip(ui, menus, "hud_preview_menus", |ui| {
         let panes = &state.panes;
-        let page = LayoutPage { kind: LayoutKind::Hud, matches: &|saved| panes.matches(saved), now: &|| panes.save(Vec::new()) };
+        let page = LayoutPage { kind: LayoutKind::Hud, matches: &|saved| panes.matches(saved), now: &|| panes.save(Vec::new()), sides: panes.side_shapes() };
         if let Some(change) = draw_layout_menu(ui, &page, &mut state.layout_pick, false) {
             state.pending_layout = Some(change);
             ui.ctx().request_repaint();

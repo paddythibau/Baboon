@@ -16,10 +16,10 @@ use eframe::egui::{Rect, Ui};
 
 use super::button_icons::{ButtonIcon, menu_config};
 use super::dock::{
-    RailIcon, RailTab, SidebarLimits, SidebarSplit, TAB_RAIL_WIDTH, draw_pane_rail, draw_sidebar_resize_handle, paint_rail_icon,
-    pane_rail_tab_rect, pane_rail_tabs_height, split_left_sidebar, split_sidebar,
+    RailEdge, RailIcon, RailState, RailTab, SidebarLimits, SidebarSplit, TAB_RAIL_WIDTH, draw_pane_rail, draw_sidebar_resize_handle,
+    paint_rail_icon, pane_rail_tab_rect, pane_rail_tabs_height, split_left_sidebar, split_sidebar,
 };
-use super::pane_layouts::{Arrangement, SavedColumn, SavedPane};
+use super::pane_layouts::{Arrangement, SavedColumn, SavedPane, SideShape};
 use super::style::{foundation_group_edge, foundation_section_bar};
 
 /// How many panes a column stacks.
@@ -101,6 +101,12 @@ struct Column {
     /// the far end, which drew it snapped shut (or open) for a frame and
     /// then sprung back to slide.
     drawn_folded: Option<bool>,
+    /// Folded, the tab a strip click slid out over the picture.
+    flyout: Option<&'static str>,
+    /// The tab the slid-out panel last showed, drawn while it slides away.
+    flyout_shown: Option<&'static str>,
+    /// Opened from a slid-out tab: the next frame opens it at once.
+    snap_open: bool,
 }
 
 /// Where the user put the page's tabs.
@@ -128,6 +134,8 @@ pub(in crate::app) struct PaneLayout {
     pub(in crate::app) rect: Rect,
     /// Its strip has the button that folds the column: the top pane's.
     fold_button: bool,
+    /// The edge its strip runs down: the one toward the picture.
+    edge: RailEdge,
     /// The tabs shown, in order.
     pub(in crate::app) tabs: Vec<GridTab>,
 }
@@ -135,7 +143,24 @@ pub(in crate::app) struct PaneLayout {
 impl PaneLayout {
     /// Where its strip's `index`th tab is.
     pub(in crate::app) fn tab_rect(&self, index: usize) -> Rect {
-        pane_rail_tab_rect(self.rect, index, self.fold_button)
+        pane_rail_tab_rect(self.rect, index, self.fold_button, self.edge)
+    }
+
+    /// Across its strip.
+    fn strip(&self) -> egui::Rangef {
+        match self.edge {
+            RailEdge::Left => egui::Rangef::new(self.rect.left(), self.rect.left() + TAB_RAIL_WIDTH),
+            RailEdge::Right => egui::Rangef::new(self.rect.right() - TAB_RAIL_WIDTH, self.rect.right()),
+        }
+    }
+}
+
+/// The edge of a `side` column's panes that their strips run down: the
+/// one toward the picture.
+fn rail_edge(side: Side) -> RailEdge {
+    match side {
+        Side::Left => RailEdge::Right,
+        Side::Right => RailEdge::Left,
     }
 }
 
@@ -149,6 +174,8 @@ pub(in crate::app) struct ColumnLayout {
     /// Sliding open or closed: its width when open, which its tabs are
     /// drawn at, cut to the room it has.
     sliding: Option<f32>,
+    /// Its width when open: a slid-out tab's, while it is folded.
+    open: f32,
 }
 
 /// Where the picture and the panes go.
@@ -179,7 +206,7 @@ impl GridLayout {
 impl GridState {
     /// Every tab at home, the columns `widths` (`[left, right]`) wide.
     pub(in crate::app) fn new(widths: [f32; 2]) -> Self {
-        Self { columns: widths.map(|width| Column { width, folded: None, panes: Vec::new(), sliding: None, drawn_folded: None }) }
+        Self { columns: widths.map(|width| Column { width, folded: None, panes: Vec::new(), sliding: None, drawn_folded: None, flyout: None, flyout_shown: None, snap_open: false }) }
     }
 
     /// Whether `side` is asked to fold on a page `page_width` wide.
@@ -198,6 +225,13 @@ impl GridState {
 
     pub(in crate::app) fn set_folded(&mut self, side: Side, folded: bool) {
         self.columns[side as usize].folded = Some(folded);
+    }
+
+    /// Its sides as the Layout menu's icon draws them.
+    pub(in crate::app) fn side_shapes(&self) -> [SideShape; 2] {
+        self.columns.each_ref().map(|column| {
+            SideShape::of(column.panes.iter().filter(|pane| !pane.tabs.is_empty()).count(), column.folded == Some(true))
+        })
     }
 
     /// Where `tab` is: its column, its pane and its place there.
@@ -320,6 +354,9 @@ impl GridState {
                     .collect(),
                 sliding: None,
                 drawn_folded: None,
+                flyout: None,
+                flyout_shown: None,
+                snap_open: false,
             }),
         }
     }
@@ -372,6 +409,7 @@ impl GridState {
                     pane,
                     rect: Rect::NOTHING,
                     fold_button: false,
+                    edge: rail_edge(side),
                     tabs: held.tabs.iter().filter_map(|id| tabs.iter().find(|tab| tab.id == *id && tab.shown).copied()).collect(),
                 })
                 .filter(|pane| !pane.tabs.is_empty())
@@ -386,7 +424,9 @@ impl GridState {
             let folded = sliding.is_none() && asked;
             let (width, limits) = match sliding {
                 Some(openness) => {
-                    (TAB_RAIL_WIDTH + (open - TAB_RAIL_WIDTH) * openness, SidebarLimits { min: TAB_RAIL_WIDTH, ..behaviour.limits })
+                    // On whole pixels as it slides, as egui lays out.
+                    let width = egui::emath::GuiRounding::round_ui(TAB_RAIL_WIDTH + (open - TAB_RAIL_WIDTH) * openness);
+                    (width, SidebarLimits { min: TAB_RAIL_WIDTH, ..behaviour.limits })
                 }
                 None if folded => (TAB_RAIL_WIDTH, SidebarLimits { min: TAB_RAIL_WIDTH, max: TAB_RAIL_WIDTH, ..behaviour.limits }),
                 None => (open, behaviour.limits),
@@ -408,7 +448,7 @@ impl GridState {
             }
             main = split.main;
             let sliding = sliding.map(|_| open);
-            columns[side as usize] = Some(ColumnLayout { rect: split.sidebar, handle: split.handle, folded, panes, sliding });
+            columns[side as usize] = Some(ColumnLayout { rect: split.sidebar, handle: split.handle, folded, panes, sliding, open });
         }
         GridLayout { page_width, main, columns }
     }
@@ -421,7 +461,7 @@ impl GridState {
             };
             let into = |index| Some(TabDrop::Into { side, pane: pane.pane, index });
             // On the strip: before the first tab whose middle is below.
-            if at.x < pane.rect.left() + TAB_RAIL_WIDTH {
+            if pane.strip().contains(at.x) {
                 return into((0..pane.tabs.len()).find(|&i| pane.tab_rect(i).center().y > at.y).unwrap_or(pane.tabs.len()));
             }
             let held = &self.columns[side as usize].panes;
@@ -462,7 +502,11 @@ impl GridState {
             // The fold button slides the column open or closed.
             let asked = self.folded(spec, side, layout.page_width);
             let id = ui.scope_id().with(("pane_grid_openness", salt, side as usize));
-            let openness = ui.ctx().animate_bool_responsive(id, !asked);
+            // Opened from its slid-out tab, already showing full width: it
+            // opens at once, with no slide.
+            let snap = std::mem::take(&mut self.columns[side as usize].snap_open);
+            let openness = if snap { ui.ctx().animate_bool_with_time(id, !asked, 0.0) } else { ui.ctx().animate_bool_responsive(id, !asked) };
+            let slid_out = self.columns[side as usize].flyout;
             self.columns[side as usize].sliding = (openness > 0.0 && openness < 1.0).then_some(openness);
             self.columns[side as usize].drawn_folded = Some(asked);
             if column.sliding.is_some() {
@@ -493,6 +537,9 @@ impl GridState {
                 let held = &mut self.columns[side as usize].panes[pane.pane];
                 let was = held.on_top(&pane.tabs).id;
                 let mut current = was;
+                let shown_out = self.columns[side as usize].flyout.filter(|out| pane.tabs.iter().any(|tab| tab.id == *out));
+                let mut flyout = shown_out;
+                let held = &mut self.columns[side as usize].panes[pane.pane];
                 let rail: Vec<_> = pane.tabs.iter().map(|tab| RailTab { tab: tab.id, icon: tab.icon, name: tab.title }).collect();
                 let mut folded = column.folded;
                 let id = format!("pane_grid_rail_{salt}_{}_{}", side as usize, pane.pane);
@@ -500,21 +547,32 @@ impl GridState {
                     Side::Left => ButtonIcon::NavigationPane,
                     Side::Right => ButtonIcon::NavigationPaneRight,
                 });
-                let content = draw_pane_rail(ui, pane.rect, &id, &rail, &mut current, &mut folded, fold_icon);
+                let state = RailState { current: &mut current, folded: &mut folded, flyout: &mut flyout };
+                let content = draw_pane_rail(ui, pane.rect, &id, &rail, state, fold_icon, pane.edge);
                 if current != was {
                     held.current = Some(current);
+                }
+                if flyout != shown_out {
+                    self.columns[side as usize].flyout = flyout;
                 }
                 // A click turns it the other way from where it is going.
                 if folded != column.folded {
                     self.set_folded(side, !asked);
+                    // Opened while a tab was slid out: that tab is the one
+                    // shown, opening at once, as it already showed full width.
+                    if let Some(out) = slid_out.filter(|_| asked) {
+                        let held = &mut self.columns[side as usize];
+                        if let Some(pane) = held.panes.iter_mut().find(|pane| pane.tabs.contains(&out)) {
+                            pane.current = Some(out);
+                        }
+                        held.drawn_folded = Some(false);
+                        held.snap_open = true;
+                    }
                 }
                 handles.extend(pane.tabs.iter().enumerate().map(|(i, tab)| (*tab, pane.tab_rect(i))));
                 let (Some(content), Some(tab)) = (content, pane.tabs.iter().find(|tab| tab.id == current)) else { continue };
                 // Sliding, its tab is drawn as wide as when open, and cut.
-                let inner = content.shrink(PANE_PADDING);
-                let full = column.sliding.map_or(inner, |open| {
-                    Rect::from_min_size(inner.min, egui::vec2(open - TAB_RAIL_WIDTH - 2.0 * PANE_PADDING, inner.height()))
-                });
+                let full = column.sliding.map_or(content.shrink(PANE_PADDING), |open| at_open_width(content, open, pane.edge));
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("pane_grid_pane", salt, side as usize, pane.pane))
@@ -528,9 +586,116 @@ impl GridState {
             if !column.folded && column.sliding.is_none() {
                 self.draw_dividers(ui, side, column);
             }
+            self.draw_flyout(ui, salt, side, column, tabs, contents);
         }
-        if let Some((tab, to)) = self.drag_tabs(ui, salt, layout, &handles, menu) {
+        let (dropped, clicked) = self.drag_tabs(ui, salt, layout, &handles, menu);
+        if let Some((tab, to)) = dropped {
             self.move_tab(tabs, tab, to);
+        }
+        // A tab clicked: picked in its pane, and while its column is
+        // folded, slid out over the picture (or put away).
+        if let Some(tab) = clicked
+            && let Some((side, pane, _)) = self.place(tab)
+        {
+            let column = &mut self.columns[side as usize];
+            if layout.column(side).is_some_and(|laid| laid.folded) {
+                column.flyout = (column.flyout != Some(tab)).then_some(tab);
+            }
+            column.panes[pane].current = Some(tab);
+        }
+    }
+
+    /// A folded column's slid-out tab: over the picture beside the strips,
+    /// which stay on the window's edge, as wide as the column when open,
+    /// sliding out and back as the column itself does. A press outside it
+    /// and the strips, Esc, or its tab again puts it away.
+    fn draw_flyout(
+        &mut self,
+        ui: &mut Ui,
+        salt: &str,
+        side: Side,
+        column: &ColumnLayout,
+        tabs: &[GridTab],
+        contents: &mut dyn FnMut(&mut Ui, &GridTab),
+    ) {
+        let held = &mut self.columns[side as usize];
+        if !column.folded {
+            held.flyout = None;
+        }
+        if held.flyout.is_some() {
+            held.flyout_shown = held.flyout;
+        }
+        let id = ui.scope_id().with(("pane_grid_flyout", salt, side as usize));
+        let openness = ui.ctx().animate_bool_responsive(id, held.flyout.is_some());
+        let tab = held.flyout_shown.and_then(|out| tabs.iter().find(|tab| tab.id == out && tab.shown));
+        let Some(tab) = tab.filter(|_| openness > 0.0 && column.folded) else {
+            held.flyout_shown = held.flyout;
+            return;
+        };
+        use egui::emath::GuiRounding as _;
+        // On whole pixels as it slides, as egui lays out.
+        let width = (column.open - TAB_RAIL_WIDTH).max(1.0).round_ui();
+        let reach = (width * openness).round_ui();
+        let (top, bottom) = (column.rect.top(), column.rect.bottom());
+        // Beside the strips, its edge sliding away from them.
+        let (full, shown) = match side {
+            Side::Left => {
+                let left = (column.rect.right() + FLYOUT_GAP).round_ui();
+                let full = Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + width, bottom)).round_ui();
+                (full, full.with_max_x(left + reach))
+            }
+            Side::Right => {
+                let right = (column.rect.left() - FLYOUT_GAP).round_ui();
+                let full = Rect::from_min_max(egui::pos2(right - width, top), egui::pos2(right, bottom)).round_ui();
+                (full, full.with_min_x(right - reach))
+            }
+        };
+        let visuals = ui.visuals().clone();
+        let radius = crate::app::editor::fields::FOUNDATION_CONTAINER_RADIUS;
+        let area = egui::Area::new(id.with("area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(full.min)
+            .movable(false)
+            .constrain(false)
+            .show(ui.ctx(), |ui| {
+                ui.set_clip_rect(shown.expand(visuals.popup_shadow.spread.into()).expand(16.0));
+                // Its shadow falls on the picture, not on the strip beside it.
+                let room = ui.clip_rect();
+                let room = match side {
+                    Side::Left => room.with_min_x(column.rect.right()),
+                    Side::Right => room.with_max_x(column.rect.left()),
+                };
+                ui.painter().with_clip_rect(room).add(visuals.popup_shadow.as_shape(shown, radius));
+                ui.painter().rect(shown, radius, visuals.panel_fill, egui::Stroke::new(1.0, foundation_group_edge()), egui::StrokeKind::Inside);
+                // Clicks on it stay on it, off the picture under it.
+                ui.interact(shown, id.with("body"), egui::Sense::click());
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("pane_grid_flyout_pane", salt, side as usize))
+                        .max_rect(full.shrink(PANE_PADDING))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child.set_clip_rect(shown.shrink(1.0));
+                contents(&mut child, tab);
+                ui.expand_to_include_rect(full);
+            });
+        if openness < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        let held = &mut self.columns[side as usize];
+        if held.flyout.is_none() {
+            return;
+        }
+        let escape = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let press = ui.input(|input| if input.pointer.any_pressed() { input.pointer.interact_pos() } else { None });
+        // A popup it opened is on a layer of its own: a press there keeps it.
+        let outside = press.is_some_and(|at| {
+            !shown.contains(at)
+                && !column.rect.contains(at)
+                && ui.ctx().layer_id_at(at).is_none_or(|layer| layer.id == area.response.layer_id.id || matches!(layer.order, egui::Order::Background | egui::Order::Middle))
+        });
+        if escape || outside {
+            held.flyout = None;
         }
     }
 
@@ -563,7 +728,7 @@ impl GridState {
     }
 
     /// Lets each tab's `handles` drag it: while one drags, where it would
-    /// go shows, and a drop there is returned.
+    /// go shows, and a drop there is returned, or the tab clicked.
     fn drag_tabs(
         &self,
         ui: &mut Ui,
@@ -571,9 +736,10 @@ impl GridState {
         layout: &GridLayout,
         handles: &[(GridTab, Rect)],
         menu: &mut dyn FnMut(&mut Ui, &'static str),
-    ) -> Option<(&'static str, TabDrop)> {
+    ) -> (Option<(&'static str, TabDrop)>, Option<&'static str>) {
         let memory = egui::Id::unique(("pane_grid_dragging", salt));
         let mut dropped = None;
+        let mut clicked_tab = None;
         let before = ui.data(|data| data.get_temp::<&'static str>(memory));
         let mut dragging = before;
         for (tab, rect) in handles {
@@ -593,7 +759,13 @@ impl GridState {
                 .style(menu_config().style)
                 .show(|ui| menu(ui, tab.id));
             if response.drag_stopped() && dragging == Some(tab.id) {
-                if let Some(at) = response.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos()) {
+                // A press let go where it began is the tab's click, not a
+                // drop: dropped on its own place, it opened a folded column
+                // the click slides it out of.
+                let clicked = ui.input(|input| input.pointer.could_any_button_be_click());
+                if clicked {
+                    clicked_tab = Some(tab.id);
+                } else if let Some(at) = response.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos()) {
                     dropped = self.drop_target(layout, tab.id, at).map(|to| (tab.id, to));
                 }
                 dragging = None;
@@ -610,13 +782,29 @@ impl GridState {
                 None => data.remove::<&'static str>(memory),
             });
         }
-        if let (Some(tab), Some(at)) = (dragging, ui.ctx().pointer_latest_pos()) {
+        // Shown once the press has moved off: a click on a tab only picks it.
+        let moved = !ui.input(|input| input.pointer.could_any_button_be_click());
+        if let (Some(tab), Some(at), true) = (dragging, ui.ctx().pointer_latest_pos(), moved) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             let icon = handles.iter().find(|(held, _)| held.id == tab).map(|(held, _)| held.icon);
             paint_drop(ui, salt, layout, self.drop_target(layout, tab, at), icon, at);
             ui.ctx().request_repaint();
         }
-        dropped
+        (dropped, clicked_tab)
+    }
+}
+
+/// The space between a folded column's strips and the tab it slides out.
+const FLYOUT_GAP: f32 = 4.0;
+
+/// A pane's `content` as wide as when its column is `open`, from its strip
+/// out, inside its padding: drawn so while it slides, and cut to `content`.
+fn at_open_width(content: Rect, open: f32, edge: RailEdge) -> Rect {
+    let inner = content.shrink(PANE_PADDING);
+    let width = open - TAB_RAIL_WIDTH - 2.0 * PANE_PADDING;
+    match edge {
+        RailEdge::Left => Rect::from_min_size(inner.min, egui::vec2(width, inner.height())),
+        RailEdge::Right => Rect::from_min_max(egui::pos2(inner.right() - width, inner.top()), inner.max),
     }
 }
 
@@ -843,6 +1031,117 @@ mod tests {
         assert!(opening.windows(2).all(|pair| pair[1] >= pair[0]), "opening never narrows: {opening:?}");
         assert!(opening[0] < open - 1.0, "the first frame of opening is not already open: {opening:?}");
         assert_eq!(*opening.last().unwrap(), open);
+    }
+
+    /// A press on a tab that hasn't moved is a click: nothing shows it being
+    /// dragged (the grabbing hand, the tab under the pointer, where it would
+    /// go). Moved off, it drags.
+    #[test]
+    fn a_click_on_a_tab_shows_no_drag() {
+        let ctx = egui::Context::default();
+        let mut state = state();
+        let mut frame = 0;
+        let mut run = |state: &mut GridState, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(area()), time: Some(frame as f64 / 60.0), events, ..Default::default() };
+            frame += 1;
+            let mut layout = None;
+            let output = crate::app::run_ui_test(&ctx, input, |ui| {
+                let laid = state.layout(&SPEC, area(), &TABS);
+                state.draw(ui, "click", &SPEC, &laid, &TABS, &mut |_, _| {}, &mut |_, _| {});
+                layout = Some(laid);
+            });
+            (layout.expect("laid out"), output.platform_output.cursor_icon)
+        };
+        let (layout, _) = run(&mut state, Vec::new());
+        let at = layout.column(Side::Right).expect("the column").panes[0].tab_rect(1).center();
+        let button = |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        run(&mut state, vec![egui::Event::PointerMoved(at)]);
+        let (_, pressed) = run(&mut state, vec![button(at, true)]);
+        let (_, held) = run(&mut state, Vec::new());
+        assert_ne!(pressed, egui::CursorIcon::Grabbing, "pressed, not yet dragging");
+        assert_ne!(held, egui::CursorIcon::Grabbing, "held still, not dragging");
+        run(&mut state, vec![button(at, false)]);
+        assert_eq!(state.picked_beside("a"), Some("b"), "the click picked it");
+        // Pressed and moved off, it drags.
+        run(&mut state, vec![button(at, true)]);
+        let away = at - egui::vec2(200.0, 0.0);
+        let (_, dragging) = run(&mut state, vec![egui::Event::PointerMoved(away)]);
+        assert_eq!(dragging, egui::CursorIcon::Grabbing, "moved off, it drags");
+        run(&mut state, vec![button(away, false)]);
+    }
+
+    /// A frame of the grid: its events in, its layout and the tabs drawn
+    /// (with their rects) out.
+    type Frames<'a> = dyn FnMut(&mut GridState, Vec<egui::Event>) -> (GridLayout, Vec<(&'static str, Rect)>) + 'a;
+
+    /// Folded, a tab clicked on its strip slides out over the picture,
+    /// leaving the picture where it is; a press outside it, or Esc, puts it
+    /// away, and a second click on its tab does too.
+    #[test]
+    fn a_folded_tab_clicked_slides_out_over_the_picture() {
+        let ctx = egui::Context::default();
+        let mut state = state();
+        state.set_folded(Side::Right, true);
+        let mut frame = 0;
+        let mut run = |state: &mut GridState, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(area()), time: Some(frame as f64 / 60.0), events, ..Default::default() };
+            frame += 1;
+            let mut drawn = Vec::new();
+            let mut layout = None;
+            let _ = crate::app::run_ui_test(&ctx, input, |ui| {
+                let laid = state.layout(&SPEC, area(), &TABS);
+                // The right column's tabs only: the tree's column stays open.
+                let mut record = |ui: &mut Ui, tab: &GridTab| if tab.home == Side::Right { drawn.push((tab.id, ui.max_rect())) };
+                state.draw(ui, "flyout", &SPEC, &laid, &TABS, &mut record, &mut |_, _| {});
+                layout = Some(laid);
+            });
+            (layout.expect("laid out"), drawn)
+        };
+        // Over it a frame first, then pressed and let go.
+        let click = |state: &mut GridState, run: &mut Frames<'_>, at: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            run(state, vec![egui::Event::PointerMoved(at)]);
+            run(state, vec![button(true)]);
+            run(state, vec![button(false)]);
+        };
+        let settle = |state: &mut GridState, run: &mut Frames<'_>| {
+            (0..30).map(|_| run(state, Vec::new())).last().expect("frames")
+        };
+        let (layout, drawn) = settle(&mut state, &mut run);
+        assert!(drawn.is_empty(), "nothing shows while folded: {drawn:?}");
+        let main = layout.main;
+        let strip = layout.column(Side::Right).expect("the column").panes[0].clone();
+        let b = strip.tab_rect(1).center();
+        click(&mut state, &mut run, b);
+        let (layout, drawn) = settle(&mut state, &mut run);
+        assert_eq!(layout.main, main, "the picture stays where it is");
+        let (tab, rect) = *drawn.last().expect("the tab slid out");
+        assert_eq!(tab, "b");
+        assert!(rect.right() < strip.rect.left() && rect.left() < main.right(), "over the picture, beside the strip: {rect:?}");
+        // A press on the picture puts it away.
+        click(&mut state, &mut run, main.center() - egui::vec2(200.0, 0.0));
+        assert!(settle(&mut state, &mut run).1.is_empty(), "a press outside puts it away");
+        // Out again, Esc puts it away.
+        click(&mut state, &mut run, b);
+        settle(&mut state, &mut run);
+        run(&mut state, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        assert!(settle(&mut state, &mut run).1.is_empty(), "Esc puts it away");
+        // And a second click on its tab.
+        click(&mut state, &mut run, b);
+        assert!(!settle(&mut state, &mut run).1.is_empty());
+        click(&mut state, &mut run, b);
+        assert!(settle(&mut state, &mut run).1.is_empty(), "its tab again puts it away");
+        assert!(state.folded(&SPEC, Side::Right, area().width()), "still folded throughout");
+        // Slid out, the fold button opens the side at once, showing that
+        // tab: no slide, as the panel already shows at full width.
+        click(&mut state, &mut run, b);
+        settle(&mut state, &mut run);
+        click(&mut state, &mut run, strip.rect.min + egui::vec2(TAB_RAIL_WIDTH * 0.5, 20.0));
+        let (layout, drawn) = run(&mut state, Vec::new());
+        assert!(!state.folded(&SPEC, Side::Right, area().width()), "opened");
+        let column = layout.column(Side::Right).expect("the column");
+        assert!(column.sliding.is_none() && !column.folded, "open at once, not sliding");
+        assert_eq!(drawn.last().map(|(tab, _)| *tab), Some("b"), "showing the tab that was out");
     }
 
     #[test]

@@ -328,7 +328,7 @@ fn draw_local_chip(ui: &mut Ui, mode: ToolMode, cx: &CardCx<'_, '_>) {
 fn draw_layout_picker(ui: &mut Ui, compact: bool, cx: &CardCx<'_, '_>) {
     // A copy: egui's memory is locked while the tab's state is borrowed.
     let state = with_tab_state::<SidebarState, _>(&cx.ctx, cx.tab_key, |state| state.clone());
-    let page = LayoutPage { kind: LayoutKind::Level, matches: &|saved| state.matches_layout(saved), now: &|| state.saved_layout() };
+    let page = LayoutPage { kind: LayoutKind::Level, matches: &|saved| state.matches_layout(saved), now: &|| state.saved_layout(), sides: state.grid.side_shapes() };
     let mut pick = state.layout_pick.clone();
     let change = draw_layout_menu(ui, &page, &mut pick, compact);
     if pick != state.layout_pick || change.is_some() {
