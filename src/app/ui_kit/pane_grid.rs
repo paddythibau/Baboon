@@ -96,6 +96,11 @@ struct Column {
     /// How far open it is while it slides open or closed (0 folded, 1
     /// open); `None` once it has settled.
     sliding: Option<f32>,
+    /// Whether it was last drawn folded: a fold asked for since starts it
+    /// sliding in the same frame's layout, rather than one frame later from
+    /// the far end, which drew it snapped shut (or open) for a frame and
+    /// then sprung back to slide.
+    drawn_folded: Option<bool>,
 }
 
 /// Where the user put the page's tabs.
@@ -174,7 +179,7 @@ impl GridLayout {
 impl GridState {
     /// Every tab at home, the columns `widths` (`[left, right]`) wide.
     pub(in crate::app) fn new(widths: [f32; 2]) -> Self {
-        Self { columns: widths.map(|width| Column { width, folded: None, panes: Vec::new(), sliding: None }) }
+        Self { columns: widths.map(|width| Column { width, folded: None, panes: Vec::new(), sliding: None, drawn_folded: None }) }
     }
 
     /// Whether `side` is asked to fold on a page `page_width` wide.
@@ -314,6 +319,7 @@ impl GridState {
                     .filter(|pane| !pane.tabs.is_empty())
                     .collect(),
                 sliding: None,
+                drawn_folded: None,
             }),
         }
     }
@@ -350,7 +356,14 @@ impl GridState {
         let mut main = area;
         let mut columns = [None, None];
         for side in SIDES {
+            let asked = self.folded(spec, side, page_width);
             let (column, behaviour) = (&self.columns[side as usize], &spec[side as usize]);
+            // Asked to fold or open since it was drawn: it slides from where
+            // it was, this frame.
+            let sliding = column.sliding.or(match column.drawn_folded {
+                Some(was) if was != asked => Some(if was { 0.0 } else { 1.0 }),
+                _ => None,
+            });
             let mut panes: Vec<PaneLayout> = column
                 .panes
                 .iter()
@@ -370,8 +383,8 @@ impl GridState {
             let least = panes.iter().map(|pane| column.panes[pane.pane].on_top(&pane.tabs).least_width);
             let open = least.fold(column.width, f32::max);
             // Sliding, it is drawn open, as wide as it has got to.
-            let folded = column.sliding.is_none() && self.folded(spec, side, page_width);
-            let (width, limits) = match column.sliding {
+            let folded = sliding.is_none() && asked;
+            let (width, limits) = match sliding {
                 Some(openness) => {
                     (TAB_RAIL_WIDTH + (open - TAB_RAIL_WIDTH) * openness, SidebarLimits { min: TAB_RAIL_WIDTH, ..behaviour.limits })
                 }
@@ -394,7 +407,7 @@ impl GridState {
                 top += height + gap;
             }
             main = split.main;
-            let sliding = column.sliding.map(|_| open);
+            let sliding = sliding.map(|_| open);
             columns[side as usize] = Some(ColumnLayout { rect: split.sidebar, handle: split.handle, folded, panes, sliding });
         }
         GridLayout { page_width, main, columns }
@@ -451,6 +464,7 @@ impl GridState {
             let id = ui.scope_id().with(("pane_grid_openness", salt, side as usize));
             let openness = ui.ctx().animate_bool_responsive(id, !asked);
             self.columns[side as usize].sliding = (openness > 0.0 && openness < 1.0).then_some(openness);
+            self.columns[side as usize].drawn_folded = Some(asked);
             if column.sliding.is_some() {
                 // Once more, to draw where it settles.
                 ui.ctx().request_repaint();
@@ -791,6 +805,44 @@ mod tests {
         late.layout(&SPEC, area(), &[TABS[0], TABS[1], TABS[3]]);
         late.layout(&SPEC, area(), &TABS);
         assert_eq!(late.ids()[1], [["a", "b", "c"]]);
+    }
+
+    /// Folded and opened again, a column slides the whole way each time:
+    /// every frame's width between the last's and where it is headed, never
+    /// snapped to the far end for a frame and then sprung back.
+    #[test]
+    fn a_column_slides_shut_and_open_without_springing_back() {
+        let ctx = egui::Context::default();
+        let mut state = state();
+        let mut widths = Vec::new();
+        for frame in 0..80 {
+            if frame == 5 {
+                state.set_folded(Side::Right, true);
+            }
+            if frame == 45 {
+                state.set_folded(Side::Right, false);
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(area()),
+                time: Some(frame as f64 / 60.0),
+                ..Default::default()
+            };
+            let _ = crate::app::run_ui_test(&ctx, input, |ui| {
+                let layout = state.layout(&SPEC, area(), &TABS);
+                widths.push(layout.column(Side::Right).expect("the column").rect.width());
+                state.draw(ui, "slide", &SPEC, &layout, &TABS, &mut |_, _| {}, &mut |_, _| {});
+            });
+        }
+        let (open, shut) = (widths[0], TAB_RAIL_WIDTH);
+        assert!(open > shut + 100.0, "{widths:?}");
+        let closing = &widths[5..45];
+        assert!(closing.windows(2).all(|pair| pair[1] <= pair[0]), "closing never widens: {closing:?}");
+        assert!(closing[0] > shut + 1.0, "the first frame of closing is not already shut: {closing:?}");
+        assert_eq!(*closing.last().unwrap(), shut);
+        let opening = &widths[45..];
+        assert!(opening.windows(2).all(|pair| pair[1] >= pair[0]), "opening never narrows: {opening:?}");
+        assert!(opening[0] < open - 1.0, "the first frame of opening is not already open: {opening:?}");
+        assert_eq!(*opening.last().unwrap(), open);
     }
 
     #[test]
