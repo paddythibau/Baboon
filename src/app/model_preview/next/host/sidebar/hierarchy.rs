@@ -750,7 +750,7 @@ fn draw_single(
                         paint_guides(ui, rect, *depth, *expandable);
                         if matches!(row.kind, NodeKind::Objects(_)) && !folder_menu.is_empty() {
                             response.context_menu(|ui| {
-                                if ui.button("New Folder…").clicked() {
+                                if crate::app::browser::context_menu_icon_button(ui, ButtonIcon::NewFolder, "New Folder…").clicked() {
                                     folder_action = Some((FolderAction::New, None));
                                     close_menu(ui);
                                 }
@@ -795,14 +795,15 @@ fn draw_single(
                         paint_guides(ui, rect, *depth, true);
                         if let Some(index) = *index {
                             response.context_menu(|ui| {
-                                for (action, label) in [
-                                    (FolderAction::New, "New Folder Inside…"),
-                                    (FolderAction::Rename, "Rename…"),
-                                    (FolderAction::MoveHere, "Move Selection Here"),
-                                    (FolderAction::Delete, "Delete…"),
+                                for (action, icon, label) in [
+                                    (FolderAction::New, ButtonIcon::NewFolder, "New Folder Inside…"),
+                                    (FolderAction::Rename, ButtonIcon::Rename, "Rename…"),
+                                    (FolderAction::MoveHere, ButtonIcon::Move, "Move Selection Here"),
+                                    (FolderAction::Delete, ButtonIcon::Garbage, "Delete…"),
                                 ] {
                                     let enabled = action != FolderAction::MoveHere || !selection.is_empty();
-                                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                    let row = ui.add_enabled_ui(enabled, |ui| crate::app::browser::context_menu_icon_button(ui, icon, label));
+                                    if row.inner.clicked() {
                                         folder_action = Some((action, Some(index)));
                                         close_menu(ui);
                                     }
@@ -1781,7 +1782,7 @@ fn draw_folder_tools(ui: &mut egui::Ui, cx: &mut CardCx<'_, '_>, game: GameId, s
     });
     let tip = |what: &str, why: &Option<String>| why.as_ref().map_or_else(|| what.to_owned(), |why| format!("{what}: refused, {why}"));
     ui.horizontal(|ui| {
-        if icon_button(ui, ButtonIcon::Add, &tip("New folder under the picked one", &structural), structural.is_none(), text_dark()).clicked() {
+        if icon_button(ui, ButtonIcon::NewFolder, &tip("New folder under the picked one", &structural), structural.is_none(), text_dark()).clicked() {
             tools.naming = Some(Naming::New);
             tools.text.clear();
         }

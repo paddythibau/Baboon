@@ -170,6 +170,8 @@ pub(in crate::app) enum ButtonIcon {
     NavigationPaneRight,
     FolderClosed,
     FolderOpen,
+    /// A folder with a plus: making a folder.
+    NewFolder,
 }
 
 pub(in crate::app) fn button_icon_svg(icon: ButtonIcon) -> &'static str {
@@ -307,6 +309,7 @@ pub(in crate::app) fn button_icon_svg(icon: ButtonIcon) -> &'static str {
         ButtonIcon::NavigationPaneRight => include_root_str!("assets/Button Icons/Navigation Pane - Right.svg"),
         ButtonIcon::FolderClosed => include_root_str!("assets/Button Icons/Folder - closed.svg"),
         ButtonIcon::FolderOpen => include_root_str!("assets/Button Icons/Folder - open.svg"),
+        ButtonIcon::NewFolder => include_root_str!("assets/Button Icons/New Folder.svg"),
     }
 }
 

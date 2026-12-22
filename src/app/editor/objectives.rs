@@ -580,7 +580,7 @@ fn draw_objective_list(ui: &mut Ui, tag: &TagFile, state: &mut ObjectivesViewSta
                 state.dialog = Some(new_objective_dialog(tag, state, has_folders));
             }
             if has_folders
-                && icon_text_button(ui, ButtonIcon::Add, "New Folder", true)
+                && icon_text_button(ui, ButtonIcon::NewFolder, "New Folder", true)
                     .on_hover_text("Make a folder to sort objectives into.")
                     .clicked()
             {
@@ -691,7 +691,6 @@ fn objective_menu(
     structural: bool,
     action: &mut Option<(usize, ObjectiveAction)>,
 ) {
-    use crate::app::browser::context_menu_icon_button;
     let full = obj::objective_count(tag) >= obj::max_objectives(tag);
     let held = objective_clipboard(ui.ctx());
     let paste_label = match &held {
@@ -699,7 +698,8 @@ fn objective_menu(
         None => "Paste…".to_owned(),
     };
     let mut item = |ui: &mut Ui, enabled: bool, icon: ButtonIcon, text: &str, what: ObjectiveAction| {
-        if ui.add_enabled_ui(enabled, |ui| context_menu_icon_button(ui, icon, text)).inner.clicked() {
+        // As the task menu's rows, so the menu is as wide as its longest.
+        if icon_text_button(ui, icon, text, enabled).clicked() {
             *action = Some((o.unwrap_or(usize::MAX), what));
             ui.close();
         }
@@ -717,7 +717,7 @@ fn objective_menu(
             ui.separator();
             item(ui, structural && !full, ButtonIcon::Add, "New Objective…", ObjectiveAction::NewObjective);
             if obj::objectives_have_folders(tag) {
-                item(ui, structural, ButtonIcon::Add, "New Folder…", ObjectiveAction::NewFolder);
+                item(ui, structural, ButtonIcon::NewFolder, "New Folder…", ObjectiveAction::NewFolder);
             }
         }
     }
@@ -884,13 +884,13 @@ fn objective_name(
             return;
         }
         let mut shown = name.to_owned();
-        let response = ui.add(egui::TextEdit::singleline(&mut shown).id(id).desired_width(NAME_FIELD_WIDTH).min_size(egui::vec2(0.0, CONTROL_HEIGHT)).align(egui::Align2::LEFT_CENTER));
+        let response = ui.add(crate::app::ui_kit::singleline_text_edit(&mut shown).id(id).desired_width(NAME_FIELD_WIDTH).min_size(egui::vec2(0.0, CONTROL_HEIGHT)).vertical_align(egui::Align::Center));
         if response.has_focus() {
             state.renaming_objective = Some((o, name.to_owned(), true));
         }
         return;
     };
-    let response = ui.add(egui::TextEdit::singleline(text).id(id).desired_width(NAME_FIELD_WIDTH).min_size(egui::vec2(0.0, CONTROL_HEIGHT)).align(egui::Align2::LEFT_CENTER));
+    let response = ui.add(crate::app::ui_kit::singleline_text_edit(text).id(id).desired_width(NAME_FIELD_WIDTH).min_size(egui::vec2(0.0, CONTROL_HEIGHT)).vertical_align(egui::Align::Center));
     if !*focused {
         response.request_focus();
         *focused = true;
@@ -932,193 +932,220 @@ fn draw_list_dialog(ui: &Ui, tag: &TagFile, state: &mut ObjectivesViewState, edi
     let folders = tree_folders(tag, state);
     let mut create = false;
     let mut cancel = false;
-    let modal = egui::Modal::new(edit.widget_id("objective_list_dialog")).show(ui.ctx(), |ui| {
-        ui.set_width(360.0);
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let problem = match &mut dialog {
-            ListDialog::NewFolder { name, focused } => {
-                ui.heading("New Folder");
-                ui.add_space(6.0);
-                ui.label("Name");
-                let field = ui.add(egui::TextEdit::singleline(name).hint_text("folder name").desired_width(f32::INFINITY));
-                if !*focused {
-                    field.request_focus();
-                    *focused = true;
-                }
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    Some("Give it a name.".to_owned())
-                } else if folders.iter().any(|&f| obj::editor_folder_name(tag, f).as_deref() == Some(trimmed)) {
-                    Some(format!("There is already a folder named {trimmed}."))
-                } else {
-                    None
-                }
-            }
-            ListDialog::NewObjective { name, zone, folder, focused } => {
-                ui.heading("New Objective");
-                ui.add_space(6.0);
-                ui.label("Name");
-                let field = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                if !*focused {
-                    field.request_focus();
-                    *focused = true;
-                }
-                ui.add_space(4.0);
-                ui.label("Zone").on_hover_text("The zone whose areas the objective's tasks use.");
-                let zones = obj::zone_names(tag);
-                let shown = |z: Option<usize>| match z {
-                    Some(z) => zones.get(z).cloned().unwrap_or_else(|| format!("zone {z}")),
-                    None => "none".to_owned(),
-                };
-                egui::ComboBox::from_id_salt("new_objective_zone")
-                    .selected_text(shown(*zone))
-                    .width(ui.available_width())
-                    .show_ui(ui, |ui| {
-                        for (z, zone_name) in zones.iter().enumerate() {
-                            ui.selectable_value(zone, Some(z), zone_name);
+    // The title, its icon and the action button's, as the app's other
+    // dialogs have them.
+    let (title, icon, verb) = match &dialog {
+        ListDialog::NewFolder { .. } => ("New Folder", ButtonIcon::NewFolder, "Create"),
+        ListDialog::NewObjective { .. } => ("New Objective", ButtonIcon::Objectives, "Create"),
+        ListDialog::DeleteObjective { .. } => ("Delete Objective?", ButtonIcon::Garbage, "Delete"),
+        ListDialog::CopyObjective { .. } => ("Copy Objective", ButtonIcon::Copy, "Copy"),
+        ListDialog::PasteObjective { .. } => ("Paste Objective", ButtonIcon::Paste, "Paste"),
+    };
+    let destructive = matches!(dialog, ListDialog::DeleteObjective { .. });
+    // A name not given yet is no mistake until the action is tried: Enter,
+    // or a click on its button while it is off.
+    let modal_id = edit.widget_id("objective_list_dialog");
+    let tried_id = modal_id.with("tried");
+    let mut tried = ui.ctx().data(|data| data.get_temp::<bool>(tried_id)).unwrap_or(false);
+    let modal = egui::Modal::new(modal_id)
+        .frame(egui::Frame::window(&ui.ctx().global_style()))
+        .show(ui.ctx(), |ui| {
+            let mut open = true;
+            WindowHeader::new(title).icon(icon).close(&mut open)
+                .width(crate::app::ui_kit::style::window_width(ui.ctx(), 400.0)).gap(12.0).draw(ui);
+            cancel |= !open;
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let problem = crate::app::ui_kit::review_rows::padded_body(ui, |ui| {
+                let problem = match &mut dialog {
+                    ListDialog::NewFolder { name, focused } => {
+                        ui.label("Name");
+                        let field = ui.add(dialog_name_field(name).hint_text("folder name"));
+                        if !*focused {
+                            field.request_focus();
+                            *focused = true;
                         }
-                    });
-                if obj::objectives_have_folders(tag) {
-                    ui.add_space(4.0);
-                    ui.label("Folder");
-                    folder_combo(ui, tag, "new_objective_folder", &folders, folder);
-                }
-                if let Some(problem) = obj::objective_name_problem(tag, name, None) {
-                    Some(problem)
-                } else if zones.is_empty() {
-                    Some("The scenario has no zones yet. Add one first.".to_owned())
-                } else {
-                    None
-                }
-            }
-            ListDialog::DeleteObjective { objective } => {
-                let objective = *objective;
-                let (name, tasks) = obj::objective(tag, objective).map_or((String::new(), 0), |o| {
-                    (string_id(&o, "name"), o.field("tasks").and_then(|f| f.as_block()).map_or(0, |b| b.len()))
-                });
-                ui.heading("Delete Objective");
-                ui.add_space(6.0);
-                ui.label(format!("Delete {name} and its {tasks} task{}?", if tasks == 1 { "" } else { "s" }));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Anything that starts in it or points at it (squads, squad groups, cues, performances, \
-                         other objectives' opposing objectives) will point at none, as in Sapien. Scripts that \
-                         name it are not changed. Undo brings it all back.",
-                    )
-                    .color(subtle_dark()),
-                );
-                None
-            }
-            ListDialog::CopyObjective { objective, keep } => {
-                let name = obj::objective(tag, *objective).map(|o| string_id(&o, "name")).unwrap_or_default();
-                ui.heading("Copy Objective");
-                ui.add_space(6.0);
-                ui.label(format!("Copy {name} to paste here or into another scenario of this game."));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "The task tree and every setting that means the same in any scenario (names, flags, \
-                         filters, attitudes, counts) always come along. Tick what else to keep: it then names \
-                         whatever is at the same place in the scenario it is pasted into, and any that point past \
-                         the end of their list there become none. The rest is cleared.",
-                    )
-                    .color(subtle_dark()),
-                );
-                ui.add_space(6.0);
-                for (label, tip, flag) in COPY_KEEPS {
-                    ui.baboon_checkbox(flag(keep), label).on_hover_text(tip);
-                }
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    if ui.small_button("All").clicked() {
-                        *keep = obj::ObjectivePaste::ALL;
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() {
+                            Some("Give it a name.".to_owned())
+                        } else if folders.iter().any(|&f| obj::editor_folder_name(tag, f).as_deref() == Some(trimmed)) {
+                            Some(format!("There is already a folder named {trimmed}."))
+                        } else {
+                            None
+                        }
                     }
-                    if ui.small_button("None").clicked() {
-                        *keep = obj::ObjectivePaste::default();
+                    ListDialog::NewObjective { name, zone, folder, focused } => {
+                        ui.label("Name");
+                        let field = ui.add(dialog_name_field(name));
+                        if !*focused {
+                            field.request_focus();
+                            *focused = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label("Zone").on_hover_text("The zone whose areas the objective's tasks use.");
+                        let zones = obj::zone_names(tag);
+                        let shown = |z: Option<usize>| match z {
+                            Some(z) => zones.get(z).cloned().unwrap_or_else(|| format!("zone {z}")),
+                            None => "none".to_owned(),
+                        };
+                        crate::app::ui_kit::ValueComboBox::from_id_salt("new_objective_zone")
+                            .selected_text(shown(*zone))
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for (z, zone_name) in zones.iter().enumerate() {
+                                    ui.selectable_value(zone, Some(z), zone_name);
+                                }
+                            });
+                        if obj::objectives_have_folders(tag) {
+                            ui.add_space(4.0);
+                            ui.label("Folder");
+                            folder_combo(ui, tag, "new_objective_folder", ui.available_width(), &folders, folder);
+                        }
+                        if let Some(problem) = obj::objective_name_problem(tag, name, None) {
+                            Some(problem)
+                        } else if zones.is_empty() {
+                            Some("The scenario has no zones yet. Add one first.".to_owned())
+                        } else {
+                            None
+                        }
                     }
-                });
-                None
-            }
-            ListDialog::PasteObjective { name, zone, folder, focused } => {
-                let held = objective_clipboard(ui.ctx());
-                ui.heading("Paste objective");
-                ui.add_space(6.0);
-                if let Some(held) = &held {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}, {} tasks, copied from {}.",
-                            held.copy.0.name, held.copy.0.task_count, held.from
-                        ))
-                        .color(subtle_dark()),
-                    );
-                    ui.add_space(4.0);
-                }
-                ui.label("Name");
-                let field = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                if !*focused {
-                    field.request_focus();
-                    *focused = true;
-                }
-                let keep = held.as_ref().map(|held| held.keep).unwrap_or_default();
-                if held.is_some() {
-                    ui.add_space(4.0);
-                    let kept = kept_names(keep);
-                    let said = if kept.is_empty() {
-                        "Keeps none of its scenario's things: they are cleared.".to_owned()
-                    } else {
-                        format!("Keeps: {}.", kept.join(", "))
-                    };
-                    ui.label(RichText::new(said).color(subtle_dark()));
-                }
-                let zones = obj::zone_names(tag);
-                if !keep.zone_and_areas {
-                    ui.add_space(6.0);
-                    ui.label("Zone").on_hover_text("The zone whose areas its tasks will use.");
-                    let shown = |z: Option<usize>| match z {
-                        Some(z) => zones.get(z).cloned().unwrap_or_else(|| format!("zone {z}")),
-                        None => "none".to_owned(),
-                    };
-                    egui::ComboBox::from_id_salt("paste_objective_zone")
-                        .selected_text(shown(*zone))
-                        .width(ui.available_width())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(zone, None, "none");
-                            for (z, zone_name) in zones.iter().enumerate() {
-                                ui.selectable_value(zone, Some(z), zone_name);
+                    ListDialog::DeleteObjective { objective } => {
+                        let objective = *objective;
+                        let (name, tasks) = obj::objective(tag, objective).map_or((String::new(), 0), |o| {
+                            (string_id(&o, "name"), o.field("tasks").and_then(|f| f.as_block()).map_or(0, |b| b.len()))
+                        });
+                        ui.label(format!("Delete {name} and its {tasks} task{}?", if tasks == 1 { "" } else { "s" }));
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Anything that starts in it or points at it (squads, squad groups, cues, performances, \
+                                 other objectives' opposing objectives) will point at none, as in Sapien. Scripts that \
+                                 name it are not changed. Undo brings it all back.",
+                            )
+                            .color(subtle_dark()),
+                        );
+                        None
+                    }
+                    ListDialog::CopyObjective { objective, keep } => {
+                        let name = obj::objective(tag, *objective).map(|o| string_id(&o, "name")).unwrap_or_default();
+                        ui.label(format!("Copy {name} to paste here or into another scenario of this game."));
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "The task tree and every setting that means the same in any scenario (names, flags, \
+                                 filters, attitudes, counts) always come along. Tick what else to keep: it then names \
+                                 whatever is at the same place in the scenario it is pasted into, and any that point past \
+                                 the end of their list there become none. The rest is cleared.",
+                            )
+                            .color(subtle_dark()),
+                        );
+                        ui.add_space(6.0);
+                        for (label, tip, flag) in COPY_KEEPS {
+                            ui.baboon_checkbox(flag(keep), label).on_hover_text(tip);
+                        }
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            if icon_text_button(ui, ButtonIcon::SelectAll, "Keep All", true).clicked() {
+                                *keep = obj::ObjectivePaste::ALL;
+                            }
+                            if icon_text_button(ui, ButtonIcon::Clear, "Keep None", true).clicked() {
+                                *keep = obj::ObjectivePaste::default();
                             }
                         });
-                }
-                if obj::objectives_have_folders(tag) {
-                    ui.add_space(4.0);
-                    ui.label("Folder");
-                    folder_combo(ui, tag, "paste_objective_folder", &folders, folder);
-                }
-                match &held {
-                    None => Some("Nothing is copied any more.".to_owned()),
-                    Some(held) if held.game != edit.game => {
-                        Some("It was copied from another game's scenario, which stores objectives differently.".to_owned())
+                        None
                     }
-                    _ => obj::objective_name_problem(tag, name, None),
+                    ListDialog::PasteObjective { name, zone, folder, focused } => {
+                        let held = objective_clipboard(ui.ctx());
+                        if let Some(held) = &held {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}, {} tasks, copied from {}.",
+                                    held.copy.0.name, held.copy.0.task_count, held.from
+                                ))
+                                .color(subtle_dark()),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        ui.label("Name");
+                        let field = ui.add(dialog_name_field(name));
+                        if !*focused {
+                            field.request_focus();
+                            *focused = true;
+                        }
+                        let keep = held.as_ref().map(|held| held.keep).unwrap_or_default();
+                        if held.is_some() {
+                            ui.add_space(4.0);
+                            let kept = kept_names(keep);
+                            let said = if kept.is_empty() {
+                                "Keeps none of its scenario's things: they are cleared.".to_owned()
+                            } else {
+                                format!("Keeps: {}.", kept.join(", "))
+                            };
+                            ui.label(RichText::new(said).color(subtle_dark()));
+                        }
+                        let zones = obj::zone_names(tag);
+                        if !keep.zone_and_areas {
+                            ui.add_space(6.0);
+                            ui.label("Zone").on_hover_text("The zone whose areas its tasks will use.");
+                            let shown = |z: Option<usize>| match z {
+                                Some(z) => zones.get(z).cloned().unwrap_or_else(|| format!("zone {z}")),
+                                None => "none".to_owned(),
+                            };
+                            crate::app::ui_kit::ValueComboBox::from_id_salt("paste_objective_zone")
+                                .selected_text(shown(*zone))
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(zone, None, "none");
+                                    for (z, zone_name) in zones.iter().enumerate() {
+                                        ui.selectable_value(zone, Some(z), zone_name);
+                                    }
+                                });
+                        }
+                        if obj::objectives_have_folders(tag) {
+                            ui.add_space(4.0);
+                            ui.label("Folder");
+                            folder_combo(ui, tag, "paste_objective_folder", ui.available_width(), &folders, folder);
+                        }
+                        match &held {
+                            None => Some("Nothing is copied any more.".to_owned()),
+                            Some(held) if held.game != edit.game => {
+                                Some("It was copied from another game's scenario, which stores objectives differently.".to_owned())
+                            }
+                            _ => obj::objective_name_problem(tag, name, None),
+                        }
+                    }
+                };
+                let unnamed = match &dialog {
+                    ListDialog::NewFolder { name, .. }
+                    | ListDialog::NewObjective { name, .. }
+                    | ListDialog::PasteObjective { name, .. } => name.trim().is_empty(),
+                    _ => false,
+                };
+                if let Some(problem) = problem.as_ref().filter(|_| tried || !unnamed) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(problem).color(error_text()));
                 }
-            }
-        };
-        ui.add_space(4.0);
-        if let Some(problem) = &problem {
-            ui.label(RichText::new(problem).color(error_text()));
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let verb = match &dialog {
-                ListDialog::DeleteObjective { .. } => "Delete",
-                ListDialog::CopyObjective { .. } => "Copy",
-                ListDialog::PasteObjective { .. } => "Paste",
-                _ => "Create",
-            };
-            create = ui.add_enabled(problem.is_none(), egui::Button::new(verb)).clicked() || (enter && problem.is_none());
-            cancel = ui.button("Cancel").clicked();
+                problem
+            });
+            ui.add_space(12.0);
+            popup_footer(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancel |= icon_text_button(ui, ButtonIcon::Clear, "Cancel", true).clicked();
+                    let action = if destructive {
+                        accent_icon_text_button(ui, ButtonAccent::Destructive, icon, verb, problem.is_none())
+                    } else {
+                        icon_text_button(ui, icon, verb, problem.is_none())
+                    };
+                    let action = match &problem {
+                        Some(problem) => action.on_disabled_hover_text(problem.as_str()),
+                        None => action,
+                    };
+                    let clicked_off = problem.is_some()
+                        && ui.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|at| action.rect.contains(at)));
+                    tried |= clicked_off || (enter && problem.is_some());
+                    create = action.clicked() || (enter && problem.is_none());
+                });
+            });
         });
-    });
     if create {
         match &dialog {
             ListDialog::NewFolder { name, .. } => {
@@ -1158,15 +1185,32 @@ fn draw_list_dialog(ui: &Ui, tag: &TagFile, state: &mut ObjectivesViewState, edi
     } else if !cancel && !modal.should_close() {
         state.dialog = Some(dialog);
     }
+    // Remembered while the window stays open; the next one starts afresh.
+    ui.ctx().data_mut(|data| {
+        if state.dialog.is_some() {
+            data.insert_temp(tried_id, tried);
+        } else {
+            data.remove::<bool>(tried_id);
+        }
+    });
+}
+
+/// A dialog's Name box, in the app's text box style: as tall as a button,
+/// its text centred in it, across the dialog.
+fn dialog_name_field(name: &mut String) -> crate::app::ui_kit::SinglelineTextEdit<'_> {
+    crate::app::ui_kit::singleline_text_edit(name)
+        .desired_width(f32::INFINITY)
+        .min_size(egui::vec2(0.0, BUTTON_HEIGHT))
+        .vertical_align(egui::Align::Center)
 }
 
 /// A box picking one of the objectives tree's `folders`, or none.
-fn folder_combo(ui: &mut Ui, tag: &TagFile, salt: impl std::hash::Hash + std::fmt::Debug, folders: &[usize], folder: &mut Option<usize>) {
+fn folder_combo(ui: &mut Ui, tag: &TagFile, salt: impl std::hash::Hash + std::fmt::Debug, width: f32, folders: &[usize], folder: &mut Option<usize>) {
     let name = |f: Option<usize>| match f {
         Some(f) => obj::editor_folder_name(tag, f).unwrap_or_else(|| format!("folder {f}")),
         None => "none".to_owned(),
     };
-    egui::ComboBox::from_id_salt(salt).selected_text(name(*folder)).width(ui.available_width().min(220.0)).show_ui(
+    crate::app::ui_kit::ValueComboBox::from_id_salt(salt).selected_text(name(*folder)).width(width).show_ui(
         ui,
         |ui| {
             ui.selectable_value(folder, None, "none");
@@ -1360,7 +1404,7 @@ fn objective_header(
                 None => "none".to_owned(),
             };
             let areas = obj::task_area_count(tag, o);
-            let combo = egui::ComboBox::from_id_salt(("objective_zone_of", o)).selected_text(shown(zone)).width(NAME_FIELD_WIDTH).show_ui(
+            let combo = crate::app::ui_kit::ValueComboBox::from_id_salt(("objective_zone_of", o)).selected_text(shown(zone)).width(NAME_FIELD_WIDTH).show_ui(
                 ui,
                 |ui| {
                     for (z, name) in zones.iter().enumerate() {
@@ -1390,7 +1434,7 @@ fn objective_header(
                 let folders = tree_folders(tag, state);
                 ui.scope(|ui| {
                     ui.set_max_width(NAME_FIELD_WIDTH);
-                    folder_combo(ui, tag, ("objective_folder_of", o), &folders, &mut folder);
+                    folder_combo(ui, tag, ("objective_folder_of", o), NAME_FIELD_WIDTH, &folders, &mut folder);
                 });
                 if folder != current {
                     queue(edit, o, ObjectiveEdit::SetFolder { folder });
@@ -1725,12 +1769,11 @@ fn draw_toolbar_buttons(
         } else {
             "Delete: the selected task and every task under it. Squads starting in a deleted task start in none.".to_owned()
         };
-        if ui.add_enabled(structural && picked > 0, egui::Button::new("Delete")).on_hover_text(delete_tip).clicked() {
+        if icon_text_button(ui, ButtonIcon::Garbage, "Delete", structural && picked > 0).on_hover_text(delete_tip).clicked() {
             delete_picked(state, edit);
         }
         ui.separator();
-        if ui
-            .add_enabled(picked > 0, egui::Button::new("Copy"))
+        if icon_text_button(ui, ButtonIcon::Copy, "Copy", picked > 0)
             .on_hover_text("Ctrl+C: copy the selected tasks, to paste into any objective of this scenario")
             .clicked()
         {
@@ -1743,8 +1786,7 @@ fn draw_toolbar_buttons(
             ),
             None => "Ctrl+V: paste copied tasks. Copy some first.".to_owned(),
         };
-        if ui
-            .add_enabled(structural && state.clipboard.is_some(), egui::Button::new("Paste"))
+        if icon_text_button(ui, ButtonIcon::Paste, "Paste", structural && state.clipboard.is_some())
             .on_hover_text(paste_tip)
             .clicked()
         {
@@ -1940,10 +1982,13 @@ fn task_menu(ui: &mut Ui, state: &mut ObjectivesViewState, structural: bool, any
     }
     if any_parents {
         ui.separator();
-        if ui.button("Expand All").clicked() {
+        // Rows like the ones above, with Expand All's and Collapse All's
+        // icons from elsewhere in the app.
+        let row = |ui: &mut Ui, icon, label| ui.add(egui::Button::image_and_text(button_icon_image(ui, icon, text_dark(), BUTTON_ICON_SIZE), label));
+        if row(ui, ButtonIcon::Opened, "Expand All").clicked() {
             pick(TaskAction::ExpandAll, ui);
         }
-        if ui.button("Collapse All").clicked() {
+        if row(ui, ButtonIcon::Closed, "Collapse All").clicked() {
             pick(TaskAction::CollapseAll, ui);
         }
     }
@@ -2650,7 +2695,7 @@ fn rename_box(
     let Some((_, _, text, focused)) = state.renaming.as_mut() else {
         return ui.label("");
     };
-    let response = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
+    let response = ui.add(crate::app::ui_kit::singleline_text_edit(text).desired_width(ui.available_width()).min_size(egui::vec2(0.0, CONTROL_HEIGHT)).vertical_align(egui::Align::Center));
     if !*focused {
         response.request_focus();
         *focused = true;
@@ -3376,6 +3421,55 @@ mod tests {
         let ops = run(&tag, &mut state, frames);
         assert_eq!(edits(&ops), vec![ObjectiveEdit::AddFolder { name: "obj_new".into() }]);
         assert_eq!(state.new_folders, vec![110]);
+    }
+
+    /// New Folder doesn't ask for a name until Create is tried without one:
+    /// a click on the button while it is off, or Enter.
+    #[test]
+    fn a_missing_name_is_said_once_create_is_tried() {
+        let Some(tag) = m10() else { return };
+        for by_enter in [false, true] {
+            let mut state = page_on_airsupport_cov();
+            state.dialog = Some(ListDialog::NewFolder { name: String::new(), focused: false });
+            let ctx = egui::Context::default();
+            let mut said = Vec::new();
+            let mut create = None;
+            with_test_edit_context(|edit| {
+                edit.group_tag = SCENARIO_GROUP;
+                edit.game = Some(GameId::HaloReach);
+                edit.structure_locked = false;
+                for frame in 0..6 {
+                    let events = match (frame, create) {
+                        (3, _) if by_enter => vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+                        (2, Some(at)) => vec![egui::Event::PointerMoved(at)],
+                        (3, Some(at)) => [true, false].map(|pressed| egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }).into(),
+                        _ => Vec::new(),
+                    };
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 1100.0))),
+                        time: Some(frame as f64 / 60.0),
+                        events,
+                        ..Default::default()
+                    };
+                    let output = crate::app::run_ui_test(&ctx, input, |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| draw_objectives_page(ui, &tag, &mut state, edit));
+                    });
+                    let texts = crate::app::painted_texts(&output);
+                    create = create.or(texts.iter().find(|(text, _)| text == "Create").map(|(_, rect)| rect.center()));
+                    said.push(texts.iter().any(|(text, _)| text == "Give it a name."));
+                }
+                assert!(edit.ops.objective_ops.is_empty(), "nothing is made without a name");
+            });
+            assert!(create.is_some(), "the window shows Create");
+            assert!(!said[..3].iter().any(|&s| s), "said before it was tried (by Enter: {by_enter}): {said:?}");
+            assert!(said[5], "never said once tried (by Enter: {by_enter}): {said:?}");
+            assert!(state.dialog.is_some(), "the window stays open");
+        }
     }
 
     #[test]

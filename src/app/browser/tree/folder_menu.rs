@@ -1042,7 +1042,7 @@ pub(in crate::app::browser) fn container_authoring_menu_items(
         });
         close_menu(ui);
     }
-    if context_menu_icon_button(ui, ButtonIcon::FolderClosed, "New folder here...").clicked() {
+    if context_menu_icon_button(ui, ButtonIcon::NewFolder, "New folder here...").clicked() {
         clicked = Some(BrowserAction::NewContainerFolder {
             parent_rel: folder_rel,
         });
