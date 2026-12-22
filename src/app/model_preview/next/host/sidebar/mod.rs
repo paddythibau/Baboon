@@ -65,7 +65,7 @@ use eframe::egui::{Rect, Ui};
 use super::panel::LevelViewInner;
 use crate::app::model_preview::next::overlay as ov;
 use super::state::with_tab_state;
-use crate::app::ui_kit::pane_layouts::{Arrangement, LayoutChange, LayoutKind, LayoutPick};
+use crate::app::ui_kit::pane_layouts::{Arrangement, LayoutChange, LayoutKind, LayoutPick, SavedPane};
 pub use super::toolbar::{ToolMode, ToolbarMenu};
 pub use self::log::LogLevel;
 use crate::app::editor::FieldEditContext;
@@ -347,6 +347,18 @@ pub struct SidebarState {
     /// out once the sidebar next draws.
     pub(in crate::app) layout_pick: LayoutPick,
     pub(in crate::app) pending_layout: Option<LayoutChange>,
+    /// What the saved layout applied placed or hid that this level's game
+    /// lacks, kept to write back when it is saved again.
+    aside: Aside,
+}
+
+/// A saved layout's tabs and hidden cards another game has and this one
+/// doesn't: layouts are shared across games.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Aside {
+    /// Each tab's column, its pane there and its id.
+    tabs: Vec<(usize, usize, String)>,
+    hidden: Vec<String>,
 }
 
 impl Default for SidebarState {
@@ -357,6 +369,7 @@ impl Default for SidebarState {
             grid: GridState::new([LEFT_DEFAULT_WIDTH, DEFAULT_WIDTH]),
             layout_pick: LayoutPick::default(),
             pending_layout: None,
+            aside: Aside::default(),
         }
     }
 }
@@ -370,18 +383,28 @@ impl SidebarState {
         set_hidden(&mut self.hidden, card, hidden);
     }
 
-    /// The panes and the hidden cards, as a saved layout keeps them.
+    /// The panes and the hidden cards, as a saved layout keeps them, with
+    /// what the layout applied kept for other games put back.
     pub(in crate::app) fn saved_layout(&self) -> Arrangement {
-        let mut hidden: Vec<String> = self.hidden.iter().map(|card| card.0.to_owned()).collect();
+        let mut hidden: Vec<String> = self.hidden.iter().map(|card| card.0.to_owned()).chain(self.aside.hidden.iter().cloned()).collect();
         hidden.sort_unstable();
-        self.grid.save(hidden)
+        let mut saved = self.grid.save(hidden);
+        for (column, pane, tab) in &self.aside.tabs {
+            let panes = &mut saved.columns[*column].panes;
+            match panes.get_mut(*pane) {
+                Some(pane) => pane.tabs.push(tab.clone()),
+                None => panes.push(SavedPane { tabs: vec![tab.clone()], current: None, share: 1.0 }),
+            }
+        }
+        saved
     }
 
     /// Whether the panes and hidden cards are as `saved` has them.
     pub(in crate::app) fn matches_layout(&self, saved: &Arrangement) -> bool {
+        let hidden = || saved.hidden.iter().filter(|name| !self.aside.hidden.contains(name));
         self.grid.matches(saved)
-            && self.hidden.len() == saved.hidden.len()
-            && saved.hidden.iter().all(|name| self.hidden.iter().any(|card| card.0 == name))
+            && self.hidden.len() == hidden().count()
+            && hidden().all(|name| self.hidden.iter().any(|card| card.0 == name))
     }
 
     /// Lays out `change` among `game`'s tabs: Standard is the panes as they
@@ -389,10 +412,20 @@ impl SidebarState {
     fn apply_layout(&mut self, change: LayoutChange, registry: &[CardDef], game: Option<GameId>) {
         let fresh = Self::default();
         match change {
-            LayoutChange::Standard => (self.hidden, self.grid) = (fresh.hidden, fresh.grid),
+            LayoutChange::Standard => (self.hidden, self.grid, self.aside) = (fresh.hidden, fresh.grid, fresh.aside),
             LayoutChange::Apply(saved) => {
-                self.grid = GridState::restore(&saved, &self.grid_tabs(registry, game));
+                let tabs = self.grid_tabs(registry, game);
+                self.grid = GridState::restore(&saved, &tabs);
                 self.hidden = registry.iter().map(|card| card.id).filter(|card| saved.hidden.iter().any(|name| name == card.0)).collect();
+                // Every tab this game can have, hidden ones too.
+                let known = tabs_of(registry, game);
+                let tabs = saved.columns.iter().enumerate().flat_map(|(column, held)| {
+                    held.panes.iter().enumerate().flat_map(move |(pane, held)| held.tabs.iter().map(move |tab| (column, pane, tab)))
+                });
+                self.aside = Aside {
+                    tabs: tabs.filter(|(_, _, tab)| !known.iter().any(|known| known.id == tab.as_str())).map(|(column, pane, tab)| (column, pane, tab.clone())).collect(),
+                    hidden: saved.hidden.iter().filter(|name| !registry.iter().any(|card| card.id.0 == name.as_str())).cloned().collect(),
+                };
             }
         }
     }

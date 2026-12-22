@@ -228,9 +228,10 @@ pub struct HierarchyState {
     entry_cache: HashMap<&'static str, (ListingKey, Arc<Vec<Entry>>)>,
     /// The single list's folder groups the user closed (`node/folder`).
     closed_folders: BTreeSet<String>,
-    /// The editor folders (by index) whose placements, and those of the
+    /// The editor folders (by path, `outer/inner`, which a folder keeps
+    /// when others are added or deleted) whose placements, and those of the
     /// folders under them, the view hides.
-    pub hidden_folders: BTreeSet<usize>,
+    pub hidden_folders: BTreeSet<String>,
     /// The selection's anchor the card last followed.
     last_anchor: Option<SubjectRef>,
     /// Scroll the list to this subject's row next pass.
@@ -302,12 +303,13 @@ pub fn hidden_subjects(ctx: &egui::Context, tab_key: &str, level: &Level) -> Vec
         return Vec::new();
     }
     let folders = &level.scenario.editor_folders;
+    let hidden = hidden_folder_indices(folders, &hidden);
     let in_hidden = |folder: u16| {
         let mut at = Some(folder);
         // The bound stops a folder that is its own ancestor.
         for _ in 0..=folders.len() {
             let Some(index) = at else { return false };
-            if hidden.contains(&usize::from(index)) {
+            if hidden.contains(&index) {
                 return true;
             }
             at = folders.get(usize::from(index)).and_then(|folder| folder.parent);
@@ -409,6 +411,20 @@ fn folder_path(folders: &[EditorFolder], index: u16) -> String {
     }
     names.reverse();
     names.join("/")
+}
+
+/// The `hidden` folder paths as `folders` numbers them now.
+fn hidden_folder_indices(folders: &[EditorFolder], hidden: &BTreeSet<String>) -> std::collections::HashSet<u16> {
+    (0..folders.len()).filter_map(|index| u16::try_from(index).ok()).filter(|index| hidden.contains(&folder_path(folders, *index))).collect()
+}
+
+/// The hidden folder paths at or under `from`, moved to `to`.
+fn rename_hidden_folders(hidden: &mut BTreeSet<String>, from: &str, to: &str) {
+    let moved: Vec<String> = hidden.iter().filter(|path| path.as_str() == from || path.strip_prefix(from).is_some_and(|rest| rest.starts_with('/'))).cloned().collect();
+    for path in moved {
+        hidden.remove(&path);
+        hidden.insert(format!("{to}{}", &path[from.len()..]));
+    }
 }
 
 /// The document's elements of `row`'s block.
@@ -771,11 +787,11 @@ fn draw_single(
                         // its inner folders') in the view, in every type.
                         let check = egui::Rect::from_min_max(egui::pos2(rect.right() - row_height, rect.top()), rect.max);
                         let node_hidden = state.is_hidden(game, node.key);
-                        let mut shown = index.is_none_or(|i| !state.hidden_folders.contains(&i));
+                        let mut shown = !state.hidden_folders.contains(name);
                         let colour = if node_hidden || !shown { ui.visuals().weak_text_color() } else { ui.visuals().text_color() };
                         let text_clip = egui::Rect::from_min_max(rect.min, egui::pos2(check.left() - TREE_GAP, rect.bottom()));
                         paint_row_text(ui, text_clip, icon, name.clone(), colour);
-                        if let Some(folder) = *index {
+                        if index.is_some() {
                             let toggled = ui
                                 .scope_builder(egui::UiBuilder::new().max_rect(check).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)), |ui| {
                                     if node_hidden {
@@ -786,9 +802,9 @@ fn draw_single(
                                 .inner;
                             if toggled {
                                 if shown {
-                                    state.hidden_folders.remove(&folder);
+                                    state.hidden_folders.remove(name);
                                 } else {
-                                    state.hidden_folders.insert(folder);
+                                    state.hidden_folders.insert(name.clone());
                                 }
                             }
                         }
@@ -1824,6 +1840,14 @@ fn draw_folder_tools(ui: &mut egui::Ui, cx: &mut CardCx<'_, '_>, game: GameId, s
                 match result {
                     Ok((label, ops)) => {
                         if submit(cx, label, ops, &format!("\"{}\"", tools.text.trim())) {
+                            // A folder hidden in the view stays hidden renamed,
+                            // and so do the folders under it.
+                            if let (Naming::Rename, Some(folder)) = (naming, tools.picked.and_then(|index| folders.get(index))) {
+                                let parent = folder.parent.and_then(|parent| folders.get(parent));
+                                let to = parent.map_or_else(|| tools.text.trim().to_owned(), |parent| format!("{}/{}", parent.path, tools.text.trim()));
+                                let from = folder.path.clone();
+                                cx.tab_state::<HierarchyState, _>(|state| rename_hidden_folders(&mut state.hidden_folders, &from, &to));
+                            }
                             tools.naming = None;
                         }
                     }
@@ -2263,6 +2287,22 @@ mod tests {
 
     fn paths(tag: &TagFile) -> Vec<String> {
         document_folders(tag.root()).into_iter().map(|folder| folder.path).collect()
+    }
+
+    #[test]
+    fn hidden_folders_follow_their_folder() {
+        let folder = |name: &str, parent| EditorFolder { name: name.to_owned(), parent };
+        let mut hidden = BTreeSet::from(["outer/inner".to_owned()]);
+        let before = [folder("outer", None), folder("spare", None), folder("inner", Some(0))];
+        assert_eq!(hidden_folder_indices(&before, &hidden), [2].into());
+        // "spare" deleted: "inner" is now index 1, and still the hidden one.
+        let after = [folder("outer", None), folder("inner", Some(0))];
+        assert_eq!(hidden_folder_indices(&after, &hidden), [1].into());
+        // Renaming its parent keeps it hidden; another folder starting with
+        // the same letters isn't touched.
+        hidden.insert("outermost".to_owned());
+        rename_hidden_folders(&mut hidden, "outer", "shell");
+        assert_eq!(hidden, BTreeSet::from(["shell/inner".to_owned(), "outermost".to_owned()]));
     }
 
     #[test]

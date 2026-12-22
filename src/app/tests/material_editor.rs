@@ -857,3 +857,40 @@ fn an_edit_in_the_material_editor_redraws_its_material_without_a_load() {
     let resolved = &data.textures.as_ref().expect("textures")[0];
     assert!(resolved.error.is_none(), "the edited material resolved: {:?}", resolved.error);
 }
+
+/// A Model Preview showing a saved layout keeps that layout's right-side
+/// width when another tab's resizing changes the shared width, and leaves
+/// the shared width alone; control: on Standard it follows the shared one.
+#[test]
+fn a_saved_layout_keeps_its_own_right_width() {
+    let mut h = Harness::new();
+    let kit = crate::app::loose_fixture::LooseKit::new("model_layout_width", "halo3_mcc");
+    kit.write_mcc("objects\\smoke", "render_model", |_| {});
+    kit.install(&mut h.app);
+    let model = kit.open(&mut h.app, "objects\\smoke.render_model");
+    let id = h.app.model.kits[h.app.model.active].id;
+    h.app.model.prefs.model_setup_width = crate::app::model_preview::DEFAULT_MODEL_SETUP_WIDTH;
+    let state = crate::app::model_preview::state::ModelPreviewState::loaded_with_shaders_for_test(&model, &[(b"rmsh", "shaders\\smoke")]);
+    h.app.views[id].caches.model_previews.insert(model.clone(), state);
+    h.idle(4);
+    let right = |h: &Harness| h.app.views[id].caches.model_previews[&model].setup_grid.width(Side::Right);
+    let shared = h.app.model.prefs.model_setup_width;
+    let saved_width = right(&h);
+
+    h.click("Standard", 0);
+    h.click("Save as New Layout\u{2026}", 0);
+    h.frame(vec![egui::Event::Text("Mine".to_owned())]);
+    h.click("Save", 0);
+    h.idle(4);
+    // Another tab widened the shared width.
+    h.app.model.prefs.model_setup_width = shared + 60.0;
+    h.idle(4);
+    assert_eq!(right(&h), saved_width, "the layout's own width");
+    assert_eq!(h.app.model.prefs.model_setup_width, shared + 60.0, "the shared width left alone");
+    assert!(h.painted.iter().any(|text| text.trim() == "Mine"), "unchanged: {:?}", h.painted);
+
+    h.click("Mine", 0);
+    h.click("Standard", 0);
+    h.idle(4);
+    assert_eq!(right(&h), shared + 60.0 + crate::app::ui_kit::dock::TAB_RAIL_WIDTH, "Standard follows the shared width");
+}

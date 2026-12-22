@@ -113,6 +113,10 @@ struct Column {
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct GridState {
     columns: [Column; 2],
+    /// The sides as last drawn, for the Layout menu's icon: folded as
+    /// asked (a narrow page folds a side by itself), and only the panes
+    /// with tabs that show.
+    drawn: [SideShape; 2],
 }
 
 /// Where a dragged tab goes.
@@ -206,7 +210,10 @@ impl GridLayout {
 impl GridState {
     /// Every tab at home, the columns `widths` (`[left, right]`) wide.
     pub(in crate::app) fn new(widths: [f32; 2]) -> Self {
-        Self { columns: widths.map(|width| Column { width, folded: None, panes: Vec::new(), sliding: None, drawn_folded: None, flyout: None, flyout_shown: None, snap_open: false }) }
+        Self {
+            columns: widths.map(|width| Column { width, folded: None, panes: Vec::new(), sliding: None, drawn_folded: None, flyout: None, flyout_shown: None, snap_open: false }),
+            drawn: [SideShape::None; 2],
+        }
     }
 
     /// Whether `side` is asked to fold on a page `page_width` wide.
@@ -227,11 +234,9 @@ impl GridState {
         self.columns[side as usize].folded = Some(folded);
     }
 
-    /// Its sides as the Layout menu's icon draws them.
+    /// Its sides as the Layout menu's icon draws them: as last drawn.
     pub(in crate::app) fn side_shapes(&self) -> [SideShape; 2] {
-        self.columns.each_ref().map(|column| {
-            SideShape::of(column.panes.iter().filter(|pane| !pane.tabs.is_empty()).count(), column.folded == Some(true))
-        })
+        self.drawn
     }
 
     /// Where `tab` is: its column, its pane and its place there.
@@ -358,6 +363,7 @@ impl GridState {
                 flyout_shown: None,
                 snap_open: false,
             }),
+            drawn: [SideShape::None; 2],
         }
     }
 
@@ -367,15 +373,18 @@ impl GridState {
     /// holding only such tabs.
     pub(in crate::app) fn matches(&self, saved: &Arrangement) -> bool {
         let named = |id: &str| saved.columns.iter().flat_map(|column| &column.panes).any(|pane| pane.tabs.iter().any(|tab| tab == id));
+        // Nor does a tab `saved` names that the page lacks (another game's,
+        // in a level layout), nor a pane of only such tabs.
+        let held = |id: &str| self.columns.iter().flat_map(|column| &column.panes).any(|pane| pane.tabs.contains(&id));
         self.columns.iter().zip(&saved.columns).all(|(column, saved)| {
             let mut panes = column.panes.iter().filter(|pane| pane.tabs.iter().any(|tab| named(tab)));
             column.width == saved.width
                 && column.folded == saved.folded
-                && saved.panes.iter().all(|saved| {
+                && saved.panes.iter().filter(|saved| saved.tabs.iter().any(|tab| held(tab))).all(|saved| {
                     panes.next().is_some_and(|pane| {
                         pane.share == saved.share
                             && pane.current.is_none_or(|current| !named(current) || Some(current) == saved.current.as_deref())
-                            && pane.tabs.iter().copied().filter(|tab| named(tab)).eq(saved.tabs.iter().map(String::as_str))
+                            && pane.tabs.iter().copied().filter(|tab| named(tab)).eq(saved.tabs.iter().map(String::as_str).filter(|tab| held(tab)))
                     })
                 })
                 && panes.next().is_none()
@@ -498,9 +507,13 @@ impl GridState {
         // Where each tab's drag starts: its button in the strip.
         let mut handles: Vec<(GridTab, Rect)> = Vec::new();
         for side in SIDES {
-            let Some(column) = layout.column(side) else { continue };
+            let Some(column) = layout.column(side) else {
+                self.drawn[side as usize] = SideShape::None;
+                continue;
+            };
             // The fold button slides the column open or closed.
             let asked = self.folded(spec, side, layout.page_width);
+            self.drawn[side as usize] = SideShape::of(column.panes.len(), asked);
             let id = ui.scope_id().with(("pane_grid_openness", salt, side as usize));
             // Opened from its slid-out tab, already showing full width: it
             // opens at once, with no slide.
@@ -1072,6 +1085,33 @@ mod tests {
 
     /// A frame of the grid: its events in, its layout and the tabs drawn
     /// (with their rects) out.
+    /// The Layout menu's icon shows the sides as drawn: a side a narrow page
+    /// folds by itself is folded, and a pane of tabs that don't show isn't
+    /// counted.
+    #[test]
+    fn the_icon_shows_the_sides_as_drawn() {
+        let ctx = egui::Context::default();
+        let mut state = state();
+        let draw = |state: &mut GridState, width: f32, tabs: &[GridTab]| {
+            let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
+            let input = egui::RawInput { screen_rect: Some(area), ..Default::default() };
+            let _ = crate::app::run_ui_test(&ctx, input, |ui| {
+                let laid = state.layout(&SPEC, area, tabs);
+                state.draw(ui, "icon", &SPEC, &laid, tabs, &mut |_, _| {}, &mut |_, _| {});
+            });
+            state.side_shapes()
+        };
+        let open = |split| SideShape::Open { split };
+        assert_eq!(draw(&mut state, 1400.0, &TABS), [open(false), open(false)]);
+        // Two panes on the right, the second holding only "c".
+        state.move_tab(&TABS, "c", split(0, true));
+        assert_eq!(draw(&mut state, 1400.0, &TABS), [open(false), open(true)]);
+        assert_eq!(draw(&mut state, 800.0, &TABS)[1], SideShape::Folded { split: true }, "folded by the narrow page");
+        let mut hidden = TABS;
+        hidden[3].shown = false;
+        assert_eq!(draw(&mut state, 1400.0, &hidden)[1], open(false), "c's pane isn't shown");
+    }
+
     type Frames<'a> = dyn FnMut(&mut GridState, Vec<egui::Event>) -> (GridLayout, Vec<(&'static str, Rect)>) + 'a;
 
     /// Folded, a tab clicked on its strip slides out over the picture,

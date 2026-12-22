@@ -335,24 +335,49 @@ fn a_saved_layout_switches_back_and_opens_new_pages() {
     page.h.idle(4);
     assert!(both(&page), "the default: {:?}", page.h.painted);
 
-    // Its "…" menu renames it, the name field opening under the list,
-    // and deletes it.
-    let more = |page: &mut Page| {
-        page.h.click("Tuning", 0);
-        let row = page.h.painted_rects.iter().filter(|(text, _)| text == "Tuning").nth(1).map(|(_, rect)| *rect).expect("Tuning's row");
+    // A row's "…" menu, opened from the menu of the page on `shown`.
+    let more = |page: &mut Page, shown: &str, name: &str| {
+        page.h.click(shown, 0);
+        let row = page.h.painted_rects.iter().filter(|(text, _)| text == name).nth(usize::from(shown == name)).map(|(_, rect)| *rect).expect("the row");
         page.h.frame(vec![egui::Event::PointerMoved(row.center())]);
         page.h.frame(Vec::new());
-        let at = page.h.ctx.data(|data| data.get_temp::<egui::Rect>(crate::app::ui_kit::pane_layouts::more_button_id("Tuning"))).expect("its \u{2026} button");
+        let at = page.h.ctx.data(|data| data.get_temp::<egui::Rect>(crate::app::ui_kit::pane_layouts::more_button_id(name))).expect("its \u{2026} button");
         page.h.click_at(at.center());
         page.h.idle(2);
     };
-    more(&mut page);
+
+    // Renaming a layout the page doesn't show leaves the page on its own.
+    page.h.click("Tuning", 0);
+    page.h.click("Save as New Layout\u{2026}", 0);
+    page.h.frame(vec![egui::Event::Text("Other".to_owned())]);
+    page.h.click("Save", 0);
+    page.h.idle(4);
+    page.h.click("Other", 0);
+    page.h.click("Tuning", 0);
+    page.h.idle(4);
+    more(&mut page, "Tuning", "Other");
+    page.h.click("Rename\u{2026}", 0);
+    page.h.idle(2);
+    page.h.frame(vec![egui::Event::Text(" 2".to_owned())]);
+    page.h.click("Rename", 0);
+    page.h.idle(4);
+    let names = |page: &Page| page.h.app.model.prefs.preview_layouts.of(LayoutKind::Hud).layouts.iter().map(|layout| layout.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&page), ["Tuning", "Other 2"]);
+    assert!(shows(&page, "Tuning") && !shows(&page, "Other 2"), "still on Tuning: {:?}", page.h.painted);
+    more(&mut page, "Tuning", "Other 2");
+    page.h.click("Delete", 0);
+    page.h.idle(4);
+    assert_eq!(names(&page), ["Tuning"]);
+
+    // Its "…" menu renames it, the name field opening under the list,
+    // and deletes it.
+    more(&mut page, "Tuning", "Tuning");
     page.h.click("Rename\u{2026}", 0);
     page.h.idle(2);
     assert!(shows(&page, "New name"), "renaming: {:?}", page.h.painted);
     page.h.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
     page.h.idle(2);
-    more(&mut page);
+    more(&mut page, "Tuning", "Tuning");
     page.h.click("Delete", 0);
     page.h.idle(4);
     let kept = page.h.app.model.prefs.preview_layouts.of(LayoutKind::Hud);

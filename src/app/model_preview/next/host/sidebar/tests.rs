@@ -554,3 +554,31 @@ fn the_fold_button_collapses_every_pane_stacked_on_its_side() {
     let output = h.settle("a", H3, registry, WIDE);
     assert!(painted(&output, "left body") && painted(&output, "alpha body"), "both back");
 }
+
+/// A level layout saved on one game and applied on another keeps the
+/// tabs and hidden cards that game lacks: it still matches, and saved
+/// again it has them where they were.
+#[test]
+fn a_level_layout_keeps_another_games_tabs() {
+    let page = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDE, 600.0));
+    let halo4 = Some(GameId::Halo4);
+    let mut on_halo4 = SidebarState::default();
+    super::layout(&mut on_halo4, page, REGISTRY_UNDER_TEST, halo4);
+    let mut saved = on_halo4.saved_layout();
+    saved.hidden.push("another_builds_card".to_owned());
+    let named = |arrangement: &Arrangement| arrangement.columns.iter().flat_map(|column| &column.panes).flat_map(|pane| pane.tabs.clone()).collect::<Vec<_>>();
+    assert!(named(&saved).iter().any(|tab| tab == HALO4_ONLY.id.0), "Halo 4's tab saved: {saved:?}");
+
+    let mut on_halo3 = SidebarState::default();
+    on_halo3.apply_layout(LayoutChange::Apply(saved.clone()), REGISTRY_UNDER_TEST, H3);
+    super::layout(&mut on_halo3, page, REGISTRY_UNDER_TEST, H3);
+    assert!(on_halo3.matches_layout(&saved), "as applied");
+    let mut again = on_halo3.saved_layout();
+    again.hidden.sort_unstable();
+    saved.hidden.sort_unstable();
+    assert_eq!(again, saved, "saved again, nothing lost");
+    // Control: Standard lets them go.
+    on_halo3.apply_layout(LayoutChange::Standard, REGISTRY_UNDER_TEST, H3);
+    super::layout(&mut on_halo3, page, REGISTRY_UNDER_TEST, H3);
+    assert!(!named(&on_halo3.saved_layout()).iter().any(|tab| tab == HALO4_ONLY.id.0));
+}

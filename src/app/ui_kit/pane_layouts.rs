@@ -341,6 +341,9 @@ struct Library {
     layouts: PreviewLayouts,
     loaded: bool,
     changed: bool,
+    /// Each rename this session, `(kind, from, to)`, in order: a page that
+    /// showed a layout under its old name follows it to the new one.
+    renamed: Vec<(LayoutKind, String, String)>,
 }
 
 fn library_id() -> egui::Id {
@@ -379,6 +382,14 @@ pub(in crate::app) struct LayoutPick {
     capture: bool,
     /// The page has taken its kind's default.
     started: bool,
+}
+
+impl LayoutPick {
+    /// Whether the page shows a saved layout (changed or not), rather than
+    /// Standard.
+    pub(in crate::app) fn is_saved(&self) -> bool {
+        self.name.is_some()
+    }
 }
 
 /// What the page is asked to do with its panes.
@@ -423,6 +434,12 @@ pub(in crate::app) struct LayoutPage<'a> {
     pub(in crate::app) now: &'a dyn Fn() -> Arrangement,
     /// The sides as they are, for the menu's icon.
     pub(in crate::app) sides: [SideShape; 2],
+}
+
+/// Where a page's menu keeps the name being typed: the page's own, so
+/// another page's menu, closed, never clears it.
+fn naming_id(ui: &Ui, kind: LayoutKind) -> egui::Id {
+    ui.scope_id().with(("pane_layouts_naming", kind))
 }
 
 /// A name being typed in the menu.
@@ -516,19 +533,32 @@ const LAYOUT_BUTTON_WIDTH: f32 = 160.0;
 /// `compact` draws the icon alone.
 pub(in crate::app) fn draw_layout_menu(ui: &mut Ui, page: &LayoutPage<'_>, pick: &mut LayoutPick, compact: bool) -> Option<LayoutChange> {
     let ctx = ui.ctx().clone();
-    // A layout deleted since it was picked: the page is Standard, changed.
-    let kept = |name: &str| with_library(&ctx, |library| library.layouts.of(page.kind).find(name).is_some());
-    if pick.name.as_deref().is_some_and(|name| !kept(name)) {
-        pick.name = None;
-        pick.applied = None;
+    // A layout renamed since it was picked (in this page's menu or
+    // another's) is followed to its new name; one deleted leaves the page
+    // on Standard, changed.
+    if let Some(name) = pick.name.take() {
+        pick.name = with_library(&ctx, |library| {
+            let mut name = name;
+            // Each rename at most once, so a rename back and forth ends.
+            for (kind, from, to) in &library.renamed {
+                if *kind == page.kind && *from == name {
+                    name.clone_from(to);
+                }
+            }
+            library.layouts.of(page.kind).find(&name).is_some().then_some(name)
+        });
+        if pick.name.is_none() {
+            pick.applied = None;
+        }
     }
     // Not before the page has laid out its first pass.
     let changed = pick.started && !pick.capture && pick.applied.as_ref().is_none_or(|applied| !(page.matches)(applied));
     let shown = pick.name.as_deref().unwrap_or(STANDARD);
     let label = if changed { format!("{shown} \u{2022}") } else { shown.to_owned() };
-    let naming_id = egui::Id::unique(("pane_layouts_naming", page.kind));
+    let naming_id = naming_id(ui, page.kind);
     let mut change = None;
     let mut edit: Option<LayoutEdit> = None;
+    let mut renamed: Option<(String, String)> = None;
     let tip = format!("Layout: {shown}{}", if changed { " (changed)" } else { "" });
     // Each layout's icon draws its own arrangement.
     let icon = |sides| ButtonIcon::Layout(LayoutShape { sides, bottom: page.kind.has_bottom_row() });
@@ -630,15 +660,21 @@ pub(in crate::app) fn draw_layout_menu(ui: &mut Ui, page: &LayoutPage<'_>, pick:
                 let confirm = ui.add_enabled(valid, egui::Button::new(if naming.renaming.is_some() { "Rename" } else { "Save" }));
                 if valid && (confirm.clicked() || entered) {
                     match naming.renaming.take() {
-                        Some(from) => edit = Some(Box::new(move |held: &mut KindLayouts| held.rename(&from, &name))),
+                        Some(from) => {
+                            // The page follows only a rename of its own layout.
+                            if pick.name.as_deref() == Some(from.as_str()) {
+                                pick.name = Some(name.clone());
+                            }
+                            renamed = Some((from.clone(), name.clone()));
+                            edit = Some(Box::new(move |held: &mut KindLayouts| held.rename(&from, &name)));
+                        }
                         None => {
                             let arrangement = (page.now)();
                             pick.applied = Some(arrangement.clone());
-                            let saved = name.clone();
-                            edit = Some(Box::new(move |held: &mut KindLayouts| held.save(&saved, arrangement)));
+                            pick.name = Some(name.clone());
+                            edit = Some(Box::new(move |held: &mut KindLayouts| held.save(&name, arrangement)));
                         }
                     }
-                    pick.name = Some(naming.text.trim().to_owned());
                     naming = Naming::default();
                     close_menu(ui);
                 }
@@ -657,6 +693,9 @@ pub(in crate::app) fn draw_layout_menu(ui: &mut Ui, page: &LayoutPage<'_>, pick:
         with_library(&ctx, |library| {
             edit(library.layouts.of_mut(page.kind));
             library.changed = true;
+            if let Some((from, to)) = renamed {
+                library.renamed.push((page.kind, from, to));
+            }
         });
     }
     change
@@ -738,6 +777,86 @@ mod tests {
         value["hud"]["default"] = json!("Gone");
         assert_eq!(PreviewLayouts::from_json(Some(&value)).of(LayoutKind::Hud).default, None);
         assert_eq!(PreviewLayouts::from_json(None), PreviewLayouts::default());
+    }
+
+    /// Draws each of `picks` as its own page's Layout menu, closed, for
+    /// one frame; `before` runs in each page's scope first.
+    fn draw_pages(ctx: &egui::Context, picks: &mut [LayoutPick], mut before: impl FnMut(usize, &Ui)) {
+        let matches = |_: &Arrangement| true;
+        let now = || arrangement(1.0);
+        let page = LayoutPage { kind: LayoutKind::Model, matches: &matches, now: &now, sides: [SideShape::None; 2] };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (at, pick) in picks.iter_mut().enumerate() {
+                ui.push_id(at, |ui| {
+                    before(at, ui);
+                    draw_layout_menu(ui, &page, pick, false);
+                });
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    fn library(ctx: &egui::Context, names: &[&str]) {
+        with_library(ctx, |library| {
+            for name in names {
+                library.layouts.of_mut(LayoutKind::Model).save(name, arrangement(1.0));
+            }
+            library.loaded = true;
+        });
+    }
+
+    /// A page showing a layout renamed in another page's menu follows it
+    /// to its new name, and a page showing another layout keeps its own;
+    /// control: one deleted leaves its page on Standard.
+    #[test]
+    fn a_page_follows_its_layout_renamed_elsewhere() {
+        let ctx = egui::Context::default();
+        library(&ctx, &["A", "B"]);
+        let picked = |name: &str| LayoutPick { name: Some(name.to_owned()), started: true, ..Default::default() };
+        let mut picks = [picked("A"), picked("B")];
+        with_library(&ctx, |library| {
+            library.layouts.of_mut(LayoutKind::Model).rename("A", "C");
+            library.renamed.push((LayoutKind::Model, "A".into(), "C".into()));
+        });
+        draw_pages(&ctx, &mut picks, |_, _| {});
+        assert_eq!(picks[0].name.as_deref(), Some("C"), "followed the rename");
+        assert_eq!(picks[1].name.as_deref(), Some("B"), "its own kept");
+        // Renamed back: followed again, and the history ends.
+        with_library(&ctx, |library| {
+            library.layouts.of_mut(LayoutKind::Model).rename("C", "A");
+            library.renamed.push((LayoutKind::Model, "C".into(), "A".into()));
+        });
+        draw_pages(&ctx, &mut picks, |_, _| {});
+        assert_eq!(picks[0].name.as_deref(), Some("A"));
+        with_library(&ctx, |library| library.layouts.of_mut(LayoutKind::Model).delete("B"));
+        draw_pages(&ctx, &mut picks, |_, _| {});
+        assert_eq!(picks[1].name, None, "deleted: Standard");
+    }
+
+    /// A name half typed in one page's menu stays while another page of the
+    /// same kind draws its menu closed; control: the page's own menu,
+    /// closed, lets it go.
+    #[test]
+    fn a_name_typed_in_one_page_survives_another_pages_menu() {
+        let ctx = egui::Context::default();
+        library(&ctx, &[]);
+        let mut picks = [LayoutPick::default(), LayoutPick::default()];
+        let mut ids = [egui::Id::NULL; 2];
+        draw_pages(&ctx, &mut picks, |at, ui| ids[at] = naming_id(ui, LayoutKind::Model));
+        assert_ne!(ids[0], ids[1], "each page its own");
+        let typed = || Naming { renaming: None, text: "Half".into(), open: true, focus: false };
+        ctx.data_mut(|data| data.insert_temp(ids[0], typed()));
+        // Only the second page draws.
+        let matches = |_: &Arrangement| true;
+        let now = || arrangement(1.0);
+        let page = LayoutPage { kind: LayoutKind::Model, matches: &matches, now: &now, sides: [SideShape::None; 2] };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.push_id(1, |ui| draw_layout_menu(ui, &page, &mut picks[1], false));
+        });
+        output.textures_delta.clear();
+        assert!(ctx.data(|data| data.get_temp::<Naming>(ids[0])).is_some_and(|naming| naming.text == "Half"), "kept");
+        draw_pages(&ctx, &mut picks, |_, _| {});
+        assert!(ctx.data(|data| data.get_temp::<Naming>(ids[0])).is_none(), "its own menu closed: gone");
     }
 
     #[test]

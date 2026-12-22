@@ -421,7 +421,11 @@ pub(in crate::app::model_preview) fn panel_rects(
     let animation = Rect::from_min_max(egui::pos2(page.left(), page.bottom() - animation_height), page.max);
     let bottom = (animation.top() - MODEL_PREVIEW_SECTION_GAP).max(page.top());
     let above = Rect::from_min_max(page.min, egui::pos2(page.right(), bottom));
-    state.setup_grid.set_width(Side::Right, setup_width + TAB_RAIL_WIDTH);
+    // Every tab on Standard shares the right column's width; one showing a
+    // saved layout keeps that layout's own.
+    if !state.layout_pick.is_saved() {
+        state.setup_grid.set_width(Side::Right, setup_width + TAB_RAIL_WIDTH);
+    }
     PanelRects { setup: state.setup_grid.layout(&SETUP_GRID, above, tabs), animation, menus }
 }
 
@@ -583,14 +587,18 @@ fn draw_setup_panes(
         grid = new_setup_grid();
     }
     // Laid out from the next pass.
-    if let Some(change) = state.pending_layout.take() {
+    let changed = state.pending_layout.take().map(|change| {
         grid = match change {
             LayoutChange::Standard => new_setup_grid(),
             LayoutChange::Apply(saved) => GridState::restore(&saved, &every_setup_tab()),
         };
         ui.ctx().request_repaint();
+    });
+    // The shared width follows the user's resizing, not a layout switched
+    // to: Standard takes the shared width from the next pass.
+    if changed.is_none() && !state.layout_pick.is_saved() {
+        *setup_width = grid.width(Side::Right) - TAB_RAIL_WIDTH;
     }
-    *setup_width = grid.width(Side::Right) - TAB_RAIL_WIDTH;
     state.setup_grid = grid;
 }
 

@@ -777,10 +777,13 @@ fn build_duplicate(env: &EditEnv<'_>, subjects: &[SubjectRef]) -> Result<EditBat
     let mut ids = IdAlloc::new(env.scenario_path);
     for (path, list) in by_block(env.game, &here) {
         let len = block_len(env.tag, &path).unwrap_or(0);
-        let elements: Vec<TagBlockElement> = list.iter().filter_map(|s| snapshot(env.tag, &path, s.index().unwrap_or(0) as usize)).collect();
+        // Each copy kept with its source: one that can't be read drops out
+        // as a pair, so the copies after it still match theirs.
+        let (sources, elements): (Vec<&SubjectRef>, Vec<TagBlockElement>) =
+            list.iter().filter_map(|s| snapshot(env.tag, &path, s.index().unwrap_or(0) as usize).map(|element| (s, element))).unzip();
         let n = elements.len();
         ops.block_ops.push(BlockOp { path: path.clone(), kind: BlockEdit::Duplicates { at: len, elements: Arc::from(elements) } });
-        for (k, subject) in list.iter().take(n).enumerate() {
+        for (k, subject) in sources.into_iter().enumerate() {
             let Some(block) = subject.block_id() else { continue };
             set_after(&mut ops, &path, len + n, len + k, copy_fixups(env.tag, env.game, block, &mut ids, false)?);
             created.push(at_index(subject, (len + k) as u32));
@@ -793,11 +796,12 @@ fn build_duplicate(env: &EditEnv<'_>, subjects: &[SubjectRef]) -> Result<EditBat
     for ((doc, block), list) in merged_by_block(&merged) {
         let tag = env.merged_docs[doc].tag;
         let len = block_len(tag, block).unwrap_or(0);
-        let elements: Vec<TagBlockElement> = list.iter().filter_map(|element| snapshot(tag, block, element.index)).collect();
+        let (sources, elements): (Vec<&MergedElement>, Vec<TagBlockElement>) =
+            list.iter().filter_map(|element| snapshot(tag, block, element.index).map(|copy| (element, copy))).unzip();
         let n = elements.len();
         let doc_ops = elsewhere_ops(env, &mut elsewhere, doc);
         doc_ops.block_ops.push(BlockOp { path: block.to_owned(), kind: BlockEdit::Duplicates { at: len, elements: Arc::from(elements) } });
-        for (k, element) in list.iter().take(n).enumerate() {
+        for (k, element) in sources.into_iter().enumerate() {
             let Some(kind) = element.subject.block_id() else { continue };
             set_after(doc_ops, block, len + n, len + k, copy_fixups(env.tag, env.game, kind, &mut ids, false)?);
             created.push(at_index(&element.subject, (len + k) as u32));
@@ -1086,10 +1090,13 @@ fn build_duplicate_between_bsps(env: &EditEnv<'_>, from: u8, to: u8) -> Result<E
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as u32;
     for (path, list) in by_block(env.game, &chosen) {
         let len = block_len(env.tag, &path).unwrap_or(0);
-        let elements: Vec<TagBlockElement> = list.iter().filter_map(|s| snapshot(env.tag, &path, s.index().unwrap_or(0) as usize)).collect();
+        // Each copy kept with its source: one that can't be read drops out
+        // as a pair, so the copies after it still match theirs.
+        let (sources, elements): (Vec<&SubjectRef>, Vec<TagBlockElement>) =
+            list.iter().filter_map(|s| snapshot(env.tag, &path, s.index().unwrap_or(0) as usize).map(|element| (s, element))).unzip();
         let n = elements.len();
         ops.block_ops.push(BlockOp { path: path.clone(), kind: BlockEdit::Duplicates { at: len, elements: Arc::from(elements) } });
-        for (k, subject) in list.iter().take(n).enumerate() {
+        for (k, subject) in sources.into_iter().enumerate() {
             let SubjectRef::Placement { kind, block_index, .. } = *subject else { continue };
             let paths = paths_of(env.tag, env.game, kind)?;
             // H3 `scenario_duplicate_bsp_objects` (S 0x1404363B0, P3-A's
@@ -2066,6 +2073,18 @@ mod tests {
         let mut doc = TagDocument::clean(tag);
         apply(&mut doc, batch);
         assert_eq!(xs(doc.tag()), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 4.0, 1.0]);
+    }
+
+    /// A duplicate whose middle object can't be read copies the others, each
+    /// selected copy its own: the one after it isn't taken for it.
+    #[test]
+    fn a_duplicate_skips_an_unreadable_object_and_keeps_the_rest_in_step() {
+        let tag = six_scenery();
+        let batch = build(&env(&tag, &[]), &EditAction::Duplicate(vec![scenery(1), scenery(40), scenery(3)])).unwrap();
+        assert_eq!(batch.after, SelectionAfter::Select(vec![scenery(6), scenery(7)]));
+        let mut doc = TagDocument::clean(tag);
+        apply(&mut doc, batch);
+        assert_eq!(xs(doc.tag()), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 1.0, 3.0]);
     }
 
     /// Cut then paste into the same document puts the element back at the
