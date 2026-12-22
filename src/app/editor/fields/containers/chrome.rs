@@ -247,7 +247,13 @@ fn draw_box(
                     .fill(foundation_group_bg())
                     .corner_radius(foundation_body_rounding())
                     .inner_margin(foundation_body_margin())
-                    .show(ui, |ui| (contents.borrow_mut())(ui, BoxPart::Body));
+                    .show(ui, |ui| {
+                        // Across the whole card, however narrow its
+                        // contents: the fill stopping where they do left a
+                        // band of the card's own colour beside them.
+                        ui.set_min_width(ui.available_width());
+                        (contents.borrow_mut())(ui, BoxPart::Body)
+                    });
             })
     });
     finish_foundation_container_spacing(ui, header.response.rect);

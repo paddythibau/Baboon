@@ -217,6 +217,25 @@ pub(in crate::app) struct ObjectivesViewState {
 }
 
 impl ObjectivesViewState {
+    /// What carries over when the tag is reloaded from disk, its edits
+    /// discarded: the page showing, the objective picked (the page clamps
+    /// one past the end), the list folded or not, the columns' widths, the
+    /// folded parents and the copied tasks. Selections, renames and dialogs
+    /// were about the discarded edits.
+    pub(in crate::app) fn kept_through_reload(self) -> Self {
+        Self {
+            active: self.active,
+            objective: self.objective,
+            list_folded: self.list_folded,
+            column_widths: self.column_widths,
+            collapsed: self.collapsed,
+            collapsed_for: self.collapsed_for,
+            clipboard: self.clipboard,
+            compact: self.compact,
+            ..Default::default()
+        }
+    }
+
     /// Show `objective`, with `task` (if any) the only task selected: what a
     /// Hierarchy row or the AI Objectives card asks of the 3D view's window.
     pub(in crate::app) fn show_task(&mut self, objective: usize, task: Option<usize>) {
@@ -935,8 +954,8 @@ fn draw_list_dialog(ui: &Ui, tag: &TagFile, state: &mut ObjectivesViewState, edi
     // The title, its icon and the action button's, as the app's other
     // dialogs have them.
     let (title, icon, verb) = match &dialog {
-        ListDialog::NewFolder { .. } => ("New Folder", ButtonIcon::NewFolder, "Create"),
-        ListDialog::NewObjective { .. } => ("New Objective", ButtonIcon::Objectives, "Create"),
+        ListDialog::NewFolder { .. } => ("New Folder", ButtonIcon::NewFolder, "Create Folder"),
+        ListDialog::NewObjective { .. } => ("New Objective", ButtonIcon::Add, "Create Objective"),
         ListDialog::DeleteObjective { .. } => ("Delete Objective?", ButtonIcon::Garbage, "Delete"),
         ListDialog::CopyObjective { .. } => ("Copy Objective", ButtonIcon::Copy, "Copy"),
         ListDialog::PasteObjective { .. } => ("Paste Objective", ButtonIcon::Paste, "Paste"),
@@ -3460,7 +3479,7 @@ mod tests {
                         egui::CentralPanel::default().show(ui, |ui| draw_objectives_page(ui, &tag, &mut state, edit));
                     });
                     let texts = crate::app::painted_texts(&output);
-                    create = create.or(texts.iter().find(|(text, _)| text == "Create").map(|(_, rect)| rect.center()));
+                    create = create.or(texts.iter().find(|(text, _)| text == "Create Folder").map(|(_, rect)| rect.center()));
                     said.push(texts.iter().any(|(text, _)| text == "Give it a name."));
                 }
                 assert!(edit.ops.objective_ops.is_empty(), "nothing is made without a name");
