@@ -436,6 +436,125 @@ struct TaskDrag {
     task: usize,
 }
 
+/// What a dragged row of the objective list carries.
+#[derive(Clone, Copy, Debug)]
+enum ListDrag {
+    Objective(usize),
+    Folder(usize),
+}
+
+/// A row of the objective list as drawn this frame, for a drag to land on.
+#[derive(Clone, Copy, Debug)]
+struct ListRow {
+    rect: egui::Rect,
+    kind: ListRowKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ListRowKind {
+    /// An objective, in the folder it shows under (`None`: under none).
+    Objective { o: usize, group: Option<usize> },
+    /// Folder `f`'s header (`header`), or the "empty" line of an empty
+    /// one; `last` is the last objective in it, drawn or folded away.
+    Folder { f: usize, last: Option<usize>, header: bool },
+}
+
+impl ListRowKind {
+    /// The folder the row belongs to.
+    fn group(self) -> Option<usize> {
+        match self {
+            ListRowKind::Objective { group, .. } => group,
+            ListRowKind::Folder { f, .. } => Some(f),
+        }
+    }
+}
+
+/// What a drop in the objective list does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListDrop {
+    /// Objective `o` moved in front of the objective now at `before` (the
+    /// block's length for the end), and into `folder` when it lands among
+    /// another folder's objectives.
+    Objective { o: usize, before: usize, folder: Option<Option<usize>> },
+    /// Folder `f` moved in front of the folder now at `before` in the
+    /// scenario's editor folders.
+    Folder { f: usize, before: usize },
+}
+
+/// How a drop in the objective list shows where it lands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ListMark {
+    /// A line between rows.
+    Line { y: f32, left: f32, right: f32 },
+    /// An outline round the folder it goes into.
+    Onto(egui::Rect),
+}
+
+/// Where `drag` lands with the pointer at `pointer` over the list's `rows`
+/// (`gap` apart), and how that shows; `None` where it would not move.
+fn plan_list_drop(rows: &[ListRow], drag: ListDrag, pointer: egui::Pos2, gap: f32) -> Option<(ListDrop, ListMark)> {
+    let row = *rows.iter().find(|row| row.rect.expand2(egui::vec2(0.0, gap / 2.0)).contains(pointer))?;
+    let above = |rect: egui::Rect| ListMark::Line { y: rect.top() - gap / 2.0, left: rect.left(), right: rect.right() };
+    let below = |rect: egui::Rect| ListMark::Line { y: rect.bottom() + gap / 2.0, left: rect.left(), right: rect.right() };
+    match drag {
+        ListDrag::Objective(o) => {
+            let from = rows.iter().find_map(|row| match row.kind {
+                ListRowKind::Objective { o: shown, group } if shown == o => Some(group),
+                _ => None,
+            })?;
+            match row.kind {
+                // Onto a folder: the end of its objectives.
+                ListRowKind::Folder { f, last, .. } => {
+                    if from == Some(f) {
+                        return None;
+                    }
+                    let before = last.map_or(o, |last| last + 1);
+                    Some((ListDrop::Objective { o, before, folder: Some(Some(f)) }, ListMark::Onto(row.rect)))
+                }
+                ListRowKind::Objective { o: target, group } => {
+                    if target == o {
+                        return None;
+                    }
+                    let upper = pointer.y < row.rect.center().y;
+                    // Next to itself in its own folder: where it already is.
+                    let at = |o: usize| rows.iter().position(|row| matches!(row.kind, ListRowKind::Objective { o: shown, .. } if shown == o));
+                    let (dragged, over) = (at(o)?, at(target)?);
+                    if group == from && ((upper && over == dragged + 1) || (!upper && over + 1 == dragged)) {
+                        return None;
+                    }
+                    let before = if upper { target } else { target + 1 };
+                    let folder = (group != from).then_some(group);
+                    let mark = if upper { above(row.rect) } else { below(row.rect) };
+                    Some((ListDrop::Objective { o, before, folder }, mark))
+                }
+            }
+        }
+        ListDrag::Folder(f) => {
+            // Over any row of a folder: in front of it in its top half,
+            // after it in its bottom half.
+            let g = row.kind.group()?;
+            if g == f {
+                return None;
+            }
+            let rect = rows.iter().filter(|row| row.kind.group() == Some(g)).map(|row| row.rect).reduce(|a, b| a.union(b))?;
+            let upper = pointer.y < rect.center().y;
+            let shown: Vec<usize> = rows
+                .iter()
+                .filter_map(|row| match row.kind {
+                    ListRowKind::Folder { f, header: true, .. } => Some(f),
+                    _ => None,
+                })
+                .collect();
+            let (at, from) = (shown.iter().position(|&x| x == g)?, shown.iter().position(|&x| x == f)?);
+            if (upper && at == from + 1) || (!upper && at + 1 == from) {
+                return None;
+            }
+            let before = if upper { g } else { g + 1 };
+            Some((ListDrop::Folder { f, before }, if upper { above(rect) } else { below(rect) }))
+        }
+    }
+}
+
 /// Where a dragged row would land on the row under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DropSpot {
@@ -616,10 +735,9 @@ const FLAG_BADGE_SIZE: f32 = 18.0;
 /// The space between two flag badges.
 const FLAG_BADGE_GAP: f32 = 3.0;
 
-/// A task's flags as small badges side by side at the right end of `rect`
-/// (its Task cell), each with its tooltip; several flags show together.
-/// Returns how wide they are, for the name to stop short of.
-fn draw_flag_badges(ui: &mut Ui, rect: egui::Rect, task: &blam_tags::TagStruct<'_>, id: egui::Id) -> f32 {
+/// A task's flags as small badges side by side in the middle of `rect`
+/// (its Flags cell), each with its tooltip; several flags show together.
+fn draw_flag_badges(ui: &mut Ui, rect: egui::Rect, task: &blam_tags::TagStruct<'_>, id: egui::Id) {
     let font = egui::TextStyle::Small.resolve(ui.style());
     let gap = FLAG_BADGE_GAP;
     let badges: Vec<_> = flag_badges(task)
@@ -631,7 +749,7 @@ fn draw_flag_badges(ui: &mut Ui, rect: egui::Rect, task: &blam_tags::TagStruct<'
         })
         .collect();
     let total: f32 = badges.iter().map(|b| b.0).sum::<f32>() + gap * badges.len().saturating_sub(1) as f32;
-    let mut x = rect.right() - total;
+    let mut x = rect.center().x - total / 2.0;
     let corner = ui.visuals().widgets.inactive.corner_radius;
     for (index, (width, galley, fill, edge, tip)) in badges.into_iter().enumerate() {
         let badge = egui::Rect::from_min_size(egui::pos2(x, rect.center().y - FLAG_BADGE_SIZE / 2.0), egui::vec2(width, FLAG_BADGE_SIZE));
@@ -642,7 +760,6 @@ fn draw_flag_badges(ui: &mut Ui, rect: egui::Rect, task: &blam_tags::TagStruct<'
         ui.interact(badge, id.with(index), Sense::hover()).on_hover_text(tip);
         x += width + gap;
     }
-    total.max(0.0)
 }
 
 /// Draw the Objectives page for `tag`.
@@ -743,6 +860,7 @@ fn draw_objective_list(ui: &mut Ui, tag: &TagFile, state: &mut ObjectivesViewSta
     let has_folders = obj::objectives_have_folders(tag);
     let structural = edit.editable && !edit.structure_locked;
     let mut action: Option<(usize, ObjectiveAction)> = None;
+    let mut dropped = None;
     draw_foundation_card(ui, "Objectives", "objective_list_card", |ui, part| match part {
         BoxPart::Trailing => {
             if icon_button(ui, ButtonIcon::Left, "Fold the objectives away, giving the task fields their room", true, foundation_block_text())
@@ -777,7 +895,7 @@ fn draw_objective_list(ui: &mut Ui, tag: &TagFile, state: &mut ObjectivesViewSta
             let inset = foundation_body_margin_x() - LIST_INSET;
             let room = ui.available_rect_before_wrap().expand2(egui::vec2(inset, 0.0));
             let mut list = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(*ui.layout()));
-            draw_objective_entries(&mut list, tag, state, count, has_folders, structural, &mut action);
+            dropped = draw_objective_entries(&mut list, tag, state, count, has_folders, structural, &mut action);
             let used = list.min_rect().shrink2(egui::vec2(inset, 0.0));
             ui.allocate_rect(used, Sense::hover());
         }
@@ -785,6 +903,47 @@ fn draw_objective_list(ui: &mut Ui, tag: &TagFile, state: &mut ObjectivesViewSta
     if let Some((o, action)) = action {
         objective_action(ui.ctx(), tag, state, edit, o, action);
     }
+    if let Some(dropped) = dropped {
+        apply_list_drop(tag, state, edit, dropped);
+    }
+}
+
+/// Queue the edits `dropped` makes: the objectives or editor folders block
+/// reordered (every index into it following) and, for an objective landing
+/// among another folder's, its folder set. The page follows the objective
+/// it shows.
+fn apply_list_drop(tag: &TagFile, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>, dropped: ListDrop) {
+    let block_len = |path: &str| tag.root().field(path).and_then(|f| f.as_block()).map_or(0, |b| b.len());
+    let (path, order) = match dropped {
+        ListDrop::Objective { o, before, folder } => {
+            if let Some(folder) = folder {
+                queue(edit, o, ObjectiveEdit::SetFolder { folder });
+            }
+            (obj::OBJECTIVES_BLOCK, super::block_table_window::block_table_move_order(block_len(obj::OBJECTIVES_BLOCK), o, before))
+        }
+        ListDrop::Folder { f, before } => {
+            (obj::EDITOR_FOLDERS_BLOCK, super::block_table_window::block_table_move_order(block_len(obj::EDITOR_FOLDERS_BLOCK), f, before))
+        }
+    };
+    if order.iter().enumerate().all(|(i, &x)| i == x) {
+        return;
+    }
+    let moved = |old: usize| order.iter().position(|&x| x == old).unwrap_or(old);
+    match dropped {
+        ListDrop::Objective { .. } => {
+            state.objective = moved(state.objective);
+            state.renaming = None;
+            state.renaming_objective = None;
+            state.script_draft = None;
+            state.script_popout = None;
+        }
+        ListDrop::Folder { .. } => {
+            for folder in &mut state.new_folders {
+                *folder = moved(*folder);
+            }
+        }
+    }
+    edit.ops.block_ops.push(BlockOp { path: path.to_owned(), kind: BlockEdit::Reorder { order } });
 }
 
 /// The objective list's rows: folders first, then objectives in none.
@@ -796,56 +955,117 @@ fn draw_objective_entries(
     has_folders: bool,
     structural: bool,
     action: &mut Option<(usize, ObjectiveAction)>,
-) {
-    ScrollArea::vertical().id_salt("objective_list").auto_shrink([false, false]).show(ui, |ui| {
-        if !has_folders {
-            for o in 0..count {
-                objective_entry(ui, tag, state, o, structural, action);
+) -> Option<ListDrop> {
+    ScrollArea::vertical()
+        .id_salt("objective_list")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let mut rows = Vec::new();
+            let entry = (structural, &mut rows);
+            if has_folders {
+                draw_folders(ui, tag, state, count, entry, action);
+            } else {
+                let (structural, rows) = entry;
+                for o in 0..count {
+                    objective_entry(ui, tag, state, (o, None), (structural, rows), action);
+                }
             }
+            let dropped = list_drag(ui, &rows);
             list_background(ui, tag, structural, action);
-            return;
+            dropped
+        })
+        .inner
+}
+
+/// The folders with their objectives, then the objectives in none.
+fn draw_folders(
+    ui: &mut Ui,
+    tag: &TagFile,
+    state: &mut ObjectivesViewState,
+    count: usize,
+    (structural, rows): (bool, &mut Vec<ListRow>),
+    action: &mut Option<(usize, ObjectiveAction)>,
+) {
+    let folders = tree_folders(tag, state);
+    for &f in &folders {
+        let name = obj::editor_folder_name(tag, f).unwrap_or_default();
+        let members: Vec<usize> = (0..count).filter(|&o| obj::objective_folder(tag, o) == Some(f)).collect();
+        let name = if name.is_empty() { format!("folder {f}") } else { name };
+        let last = members.last().copied();
+        folder_entry(ui, (f, last), &name, (structural, rows), |ui, rows| {
+            for &o in &members {
+                objective_entry(ui, tag, state, (o, Some(f)), (structural, rows), action);
+            }
+            if members.is_empty() {
+                let empty = ui
+                    .label(RichText::new("empty").color(subtle_dark()))
+                    .on_hover_text("Drag an objective here, or pick this folder in the folder box above its tasks.");
+                rows.push(ListRow { rect: empty.rect.with_min_x(ui.max_rect().left()).with_max_x(ui.max_rect().right()), kind: ListRowKind::Folder { f, last: None, header: false } });
+            }
+        });
+    }
+    // Objectives in no folder (or in one this list doesn't show) sit
+    // under Objectives itself, after the folders.
+    for o in (0..count).filter(|&o| obj::objective_folder(tag, o).is_none_or(|f| !folders.contains(&f))) {
+        objective_entry(ui, tag, state, (o, None), (structural, rows), action);
+    }
+}
+
+/// An objective or folder dragged over the list's `rows`: mark where it
+/// would land and, once it is let go, say so.
+fn list_drag(ui: &Ui, rows: &[ListRow]) -> Option<ListDrop> {
+    let drag = egui::DragAndDrop::payload::<ListDrag>(ui.ctx())?;
+    let pointer = ui.ctx().pointer_interact_pos()?;
+    let (dropped, mark) = plan_list_drop(rows, *drag, pointer, ui.spacing().item_spacing.y)?;
+    let stroke = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
+    match mark {
+        ListMark::Line { y, left, right } => {
+            ui.painter().circle_filled(egui::pos2(left + 3.5, y), 3.5, stroke.color);
+            ui.painter().hline(left + 3.5..=right, y, stroke);
         }
-        let folders = tree_folders(tag, state);
-        for &f in &folders {
-            let name = obj::editor_folder_name(tag, f).unwrap_or_default();
-            let members: Vec<usize> = (0..count).filter(|&o| obj::objective_folder(tag, o) == Some(f)).collect();
-            let name = if name.is_empty() { format!("folder {f}") } else { name };
-            folder_entry(ui, f, &name, |ui| {
-                for &o in &members {
-                    objective_entry(ui, tag, state, o, structural, action);
-                }
-                if members.is_empty() {
-                    ui.label(RichText::new("empty").color(subtle_dark()))
-                        .on_hover_text("Put an objective in it with the folder box above its tasks.");
-                }
-            });
+        ListMark::Onto(rect) => {
+            ui.painter().rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
         }
-        // Objectives in no folder (or in one this list doesn't show) sit
-        // under Objectives itself, after the folders.
-        for o in (0..count).filter(|&o| obj::objective_folder(tag, o).is_none_or(|f| !folders.contains(&f))) {
-            objective_entry(ui, tag, state, o, structural, action);
-        }
-        list_background(ui, tag, structural, action);
-    });
+    }
+    if !ui.input(|i| i.pointer.any_released()) {
+        return None;
+    }
+    egui::DragAndDrop::take_payload::<ListDrag>(ui.ctx())?;
+    Some(dropped)
 }
 
 /// A folder in the objective list: a row as wide as the list with the left
 /// pane's small chevron and the folder's name, which shows or hides the
 /// objectives in it, drawn indented below.
-fn folder_entry(ui: &mut Ui, f: usize, name: &str, contents: impl FnOnce(&mut Ui)) {
-    let id = ui.make_persistent_id(("objective_folder", f));
+fn folder_entry(
+    ui: &mut Ui,
+    (f, last): (usize, Option<usize>),
+    name: &str,
+    (structural, rows): (bool, &mut Vec<ListRow>),
+    contents: impl FnOnce(&mut Ui, &mut Vec<ListRow>),
+) {
+    // Open or shut by name, so a folder keeps it when folders move.
+    let id = ui.make_persistent_id(("objective_folder", name));
     let mut folder = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
-    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), Sense::click());
+    let sense = if structural { Sense::click_and_drag() } else { Sense::click() };
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), sense);
+    rows.push(ListRow { rect, kind: ListRowKind::Folder { f, last, header: true } });
     if row.clicked() {
         folder.toggle(ui);
     }
+    if structural {
+        row.dnd_set_drag_payload(ListDrag::Folder(f));
+        if row.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+    }
+    let pad = ui.spacing().button_padding.x;
+    let chevron = rect.left_center() + egui::vec2(pad + 4.0, 0.0);
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact_selectable(&row, false);
         if row.hovered() {
             ui.painter().rect(rect, visuals.corner_radius, visuals.weak_bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
         }
-        let pad = ui.spacing().button_padding.x;
-        let chevron = rect.left_center() + egui::vec2(pad + 4.0, 0.0);
         crate::app::ui_kit::button_icons::paint_disclosure_chevron(ui, chevron, folder.openness(ui.ctx()));
         ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
             chevron + egui::vec2(4.0 + pad, 0.0),
@@ -855,7 +1075,19 @@ fn folder_entry(ui: &mut Ui, f: usize, name: &str, contents: impl FnOnce(&mut Ui
             visuals.text_color(),
         );
     }
-    folder.show_body_indented(&row, ui, contents);
+    // egui's own guide sits half an indent left of the body, not under this
+    // row's chevron: draw it under the chevron instead, as the left pane does.
+    let draw_guide = ui.visuals().indent_has_left_vline;
+    ui.visuals_mut().indent_has_left_vline = false;
+    let body = folder.show_body_indented(&row, ui, |ui| contents(ui, rows));
+    ui.visuals_mut().indent_has_left_vline = draw_guide;
+    if draw_guide && let Some(body) = body {
+        use egui::emath::GuiRounding as _;
+        let ppp = ui.painter().pixels_per_point();
+        let top = egui::pos2(chevron.x, body.response.rect.top()).round_to_pixel_center(ppp);
+        let bottom = body.response.rect.bottom() - 2.0;
+        ui.painter().vline(top.x, top.y..=bottom, ui.visuals().widgets.noninteractive.bg_stroke);
+    }
 }
 
 /// The empty space below the objective list: right-click it to paste an
@@ -995,8 +1227,8 @@ fn objective_entry(
     ui: &mut Ui,
     tag: &TagFile,
     state: &mut ObjectivesViewState,
-    o: usize,
-    structural: bool,
+    (o, group): (usize, Option<usize>),
+    (structural, rows): (bool, &mut Vec<ListRow>),
     action: &mut Option<(usize, ObjectiveAction)>,
 ) {
     let Some(objective) = obj::objective(tag, o) else { return };
@@ -1006,7 +1238,15 @@ fn objective_entry(
     // As wide as the list, its name at the left and its task count in a
     // column at the right, muted.
     let selected = state.objective == o;
-    let (rect, entry) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), Sense::click());
+    let sense = if structural { Sense::click_and_drag() } else { Sense::click() };
+    let (rect, entry) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), sense);
+    rows.push(ListRow { rect, kind: ListRowKind::Objective { o, group } });
+    if structural {
+        entry.dnd_set_drag_payload(ListDrag::Objective(o));
+        if entry.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+    }
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact_selectable(&entry, false);
         // Picked as the left navigation pane picks a row: half the
@@ -2415,7 +2655,8 @@ fn apply_task_action(tag: &TagFile, tree: &TaskTree, state: &mut ObjectivesViewS
 
 /// The columns, in order: header, width, and what the header's tooltip says.
 const COLUMNS: [(&str, f32, &str); COLUMN_COUNT] = [
-    ("Task", 290.0, "Priority, name and flags (L+ latch on, L- latch off, G gate, 1 single use, X disabled). Click the selected task's name (or double-click it) to rename it."),
+    ("Task", 240.0, "Priority and name. Click the selected task's name (or double-click it) to rename it."),
+    ("Flags", FLAGS_WIDTH, "L+ latch on, L- latch off, G gate, 1 single use, X disabled"),
     ("Conditions", 300.0, "The activation script: blue when edited and not compiled yet, red when it failed to compile"),
     ("Excl", 34.0, "Exclusive: the filter takes only the actors it names"),
     ("Filter", 130.0, "Which actors the task takes"),
@@ -2428,22 +2669,26 @@ const COLUMNS: [(&str, f32, &str); COLUMN_COUNT] = [
     ("Kungfu", NUMBER_WIDTH, "Kungfu count"),
     ("#fps", 52.0, "Firing points in the task's areas"),
 ];
-const COLUMN_COUNT: usize = 12;
+const COLUMN_COUNT: usize = 13;
+/// The Flags column's width: room for the most flags a task carries at
+/// once (four, as latch on and latch off go one at a time), centred.
+const FLAGS_WIDTH: f32 = 4.0 * FLAG_BADGE_SIZE + 3.0 * FLAG_BADGE_GAP + 16.0;
 /// Every number column's width, Min through Kungfu: one size, so their
 /// boxes match.
 const NUMBER_WIDTH: f32 = 48.0;
 const TASK_COLUMN: usize = 0;
-const CONDITIONS_COLUMN: usize = 1;
-const EXCLUSIVE_COLUMN: usize = 2;
-const FILTER_COLUMN: usize = 3;
-const ATTITUDE_COLUMN: usize = 4;
-const MIN_COLUMN: usize = 5;
-const MAX_COLUMN: usize = 6;
-const BODIES_COLUMN: usize = 7;
-const LIFE_COLUMN: usize = 8;
-const STRENGTH_COLUMN: usize = 9;
-const KUNGFU_COLUMN: usize = 10;
-const FIRING_POINTS_COLUMN: usize = 11;
+const FLAGS_COLUMN: usize = 1;
+const CONDITIONS_COLUMN: usize = 2;
+const EXCLUSIVE_COLUMN: usize = 3;
+const FILTER_COLUMN: usize = 4;
+const ATTITUDE_COLUMN: usize = 5;
+const MIN_COLUMN: usize = 6;
+const MAX_COLUMN: usize = 7;
+const BODIES_COLUMN: usize = 8;
+const LIFE_COLUMN: usize = 9;
+const STRENGTH_COLUMN: usize = 10;
+const KUNGFU_COLUMN: usize = 11;
+const FIRING_POINTS_COLUMN: usize = 12;
 /// The space between two columns.
 const COLUMN_GAP: f32 = 6.0;
 /// The columns the page's header resizes, and how narrow and wide each goes.
@@ -2483,7 +2728,7 @@ struct ColumnLayout {
 /// The floating window's narrower columns, by column: the task's name,
 /// Filter and Attitude. Conditions runs between its least and its full
 /// width, taking what the window leaves.
-const COMPACT_WIDTHS: [(usize, f32); 3] = [(TASK_COLUMN, 240.0), (FILTER_COLUMN, 95.0), (ATTITUDE_COLUMN, 80.0)];
+const COMPACT_WIDTHS: [(usize, f32); 3] = [(TASK_COLUMN, 190.0), (FILTER_COLUMN, 95.0), (ATTITUDE_COLUMN, 80.0)];
 const COMPACT_CONDITIONS_MIN: f32 = 110.0;
 /// The least the page narrows an undragged Conditions column to, fitting
 /// the whole row in its room.
@@ -2607,7 +2852,7 @@ fn draw_header_row(ui: &mut Ui, columns: &ColumnLayout, widths: Option<&mut [Opt
         // past the priority blocks.
         let (name, _, tip) = COLUMNS[column];
         let mut cell = cell_ui(ui, cell);
-        if matches!(column, EXCLUSIVE_COLUMN | MIN_COLUMN..=FIRING_POINTS_COLUMN) {
+        if matches!(column, FLAGS_COLUMN | EXCLUSIVE_COLUMN | MIN_COLUMN..=FIRING_POINTS_COLUMN) {
             cell = centered(cell);
         }
         if column == TASK_COLUMN {
@@ -2903,13 +3148,6 @@ fn draw_task_row(
             // Twice the usual gap before the name.
             cell.add_space(cell.spacing().item_spacing.x);
         }
-        // The flags at the cell's right end, the name cut short before them:
-        // however many there are, they run back toward the name, never on
-        // into Conditions.
-        let badges = draw_flag_badges(&mut cell, task_cell, task, edit.widget_id(("objective_flag_badges", objective, t)));
-        let name_end = if badges > 0.0 { task_cell.right() - badges - FLAG_BADGE_GAP * 2.0 } else { task_cell.right() };
-        let name_room = egui::vec2((name_end - cell.cursor().left()).max(0.0), task_cell.height());
-        let mut cell = cell.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(cell.cursor().left(), task_cell.top()), name_room)).layout(egui::Layout::left_to_right(egui::Align::Center)));
         if renaming {
             rename_box(&mut cell, task, &task_path, state, edit);
         } else {
@@ -2922,6 +3160,11 @@ fn draw_task_row(
                 name.on_hover_text(priority_tip);
             }
         }
+    }
+
+    // Flags: a badge for each, centred.
+    if let Some(r) = cells[FLAGS_COLUMN] {
+        draw_flag_badges(ui, r, task, edit.widget_id(("objective_flag_badges", objective, t)));
     }
 
     // Conditions: the activation script, coloured as Sapien colours it.
@@ -3982,6 +4225,177 @@ mod tests {
     }
 
     /// New folder: typed, created with Enter, top level, shown while empty.
+    /// Rows of a made-up list: folder 3 with objectives 0 and 2, folder 5
+    /// empty, then objective 1 in none, each 20 high and 4 apart.
+    fn list_rows() -> Vec<ListRow> {
+        let kinds = [
+            ListRowKind::Folder { f: 3, last: Some(2), header: true },
+            ListRowKind::Objective { o: 0, group: Some(3) },
+            ListRowKind::Objective { o: 2, group: Some(3) },
+            ListRowKind::Folder { f: 5, last: None, header: true },
+            ListRowKind::Folder { f: 5, last: None, header: false },
+            ListRowKind::Objective { o: 1, group: None },
+        ];
+        kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| ListRow { rect: egui::Rect::from_min_size(egui::pos2(0.0, i as f32 * 24.0), egui::vec2(200.0, 20.0)), kind })
+            .collect()
+    }
+
+    fn list_drop_at(drag: ListDrag, row: usize, upper: bool) -> Option<ListDrop> {
+        let y = row as f32 * 24.0 + if upper { 4.0 } else { 16.0 };
+        plan_list_drop(&list_rows(), drag, egui::pos2(100.0, y), 4.0).map(|(dropped, _)| dropped)
+    }
+
+    #[test]
+    fn an_objective_drops_between_objectives_and_into_folders() {
+        // Above objective 0, in its own folder: in front of it.
+        assert_eq!(list_drop_at(ListDrag::Objective(2), 1, true), Some(ListDrop::Objective { o: 2, before: 0, folder: None }));
+        // Where it already is: nothing.
+        assert_eq!(list_drop_at(ListDrag::Objective(2), 1, false), None);
+        assert_eq!(list_drop_at(ListDrag::Objective(2), 2, true), None);
+        // Among another folder's objectives: it joins that folder.
+        assert_eq!(list_drop_at(ListDrag::Objective(1), 2, false), Some(ListDrop::Objective { o: 1, before: 3, folder: Some(Some(3)) }));
+        // Below the objectives in none: out of its folder.
+        assert_eq!(list_drop_at(ListDrag::Objective(0), 5, false), Some(ListDrop::Objective { o: 0, before: 2, folder: Some(None) }));
+        // Onto a folder's header or its "empty" line: into it.
+        assert_eq!(list_drop_at(ListDrag::Objective(1), 3, false), Some(ListDrop::Objective { o: 1, before: 1, folder: Some(Some(5)) }));
+        assert_eq!(list_drop_at(ListDrag::Objective(1), 4, true), Some(ListDrop::Objective { o: 1, before: 1, folder: Some(Some(5)) }));
+        assert_eq!(list_drop_at(ListDrag::Objective(1), 0, true), Some(ListDrop::Objective { o: 1, before: 3, folder: Some(Some(3)) }));
+        // Onto its own folder: nothing.
+        assert_eq!(list_drop_at(ListDrag::Objective(0), 0, false), None);
+    }
+
+    #[test]
+    fn a_folder_drops_before_or_after_another() {
+        // Folder 5 over folder 3's top half: in front of it.
+        assert_eq!(list_drop_at(ListDrag::Folder(5), 0, true), Some(ListDrop::Folder { f: 5, before: 3 }));
+        // Over folder 3's bottom half (its last objective): after it, where
+        // it already is.
+        assert_eq!(list_drop_at(ListDrag::Folder(5), 2, false), None);
+        // Folder 3 below folder 5.
+        assert_eq!(list_drop_at(ListDrag::Folder(3), 4, false), Some(ListDrop::Folder { f: 3, before: 6 }));
+        // Not among the objectives in no folder.
+        assert_eq!(list_drop_at(ListDrag::Folder(3), 5, false), None);
+    }
+
+    /// The first field called `name` in `holder` or the structs in it.
+    fn nested_int(holder: blam_tags::TagStruct<'_>, name: &str) -> Option<i64> {
+        holder.fields().find_map(|field| {
+            if field.name() == name {
+                return field.value()?.int_any().map(|v| v as i64);
+            }
+            field.as_struct().and_then(|inner| nested_int(inner, name))
+        })
+    }
+
+    /// Apply what `dropped` queues to `tag`, as the page does.
+    fn apply_drop(tag: &mut TagFile, state: &mut ObjectivesViewState, dropped: ListDrop) {
+        let mut ops = None;
+        with_test_edit_context(|edit| {
+            edit.group_tag = SCENARIO_GROUP;
+            edit.game = Some(GameId::HaloReach);
+            edit.structure_locked = false;
+            apply_list_drop(tag, state, edit, dropped);
+            ops = Some(std::mem::take(edit.ops));
+        });
+        let mut ops = ops.unwrap();
+        ops.index_targets = Some(crate::core::index_targets::load(None, Some(GameId::HaloReach), false));
+        crate::core::document::apply::apply_ops_to_tag(tag, ops, Some(GameId::HaloReach)).unwrap();
+    }
+
+    #[test]
+    fn moving_an_objective_keeps_its_squads_and_the_page_on_it() {
+        let Some(mut tag) = m10() else { return };
+        let count = obj::objective_count(&tag);
+        let names = |tag: &TagFile| (0..count).map(|o| string_id(&obj::objective(tag, o).unwrap(), "name")).collect::<Vec<_>>();
+        let squads = |tag: &TagFile| {
+            let root = tag.root();
+            let block = root.field("squads").unwrap().as_block().unwrap();
+            block.iter().map(|squad| nested_int(squad, "initial objective")).collect::<Vec<_>>()
+        };
+        let (old_names, old_squads) = (names(&tag), squads(&tag));
+        let moved = 13;
+        let folder = obj::objective_folder(&tag, 0);
+        assert_ne!(folder, obj::objective_folder(&tag, moved), "a test of moving folders too");
+        let mut state = ObjectivesViewState { active: true, objective: moved, ..Default::default() };
+        apply_drop(&mut tag, &mut state, ListDrop::Objective { o: moved, before: 0, folder: Some(folder) });
+        let new_names = names(&tag);
+        assert_eq!(new_names[0], old_names[moved]);
+        assert_eq!(state.objective, 0, "the page follows it");
+        assert_eq!(obj::objective_folder(&tag, 0), folder);
+        // Every squad still starts on the objective it named.
+        let name_of = |names: &[String], o: Option<i64>| o.and_then(|o| usize::try_from(o).ok()).and_then(|o| names.get(o).cloned());
+        for (old, new) in old_squads.iter().zip(squads(&tag)) {
+            assert_eq!(name_of(&old_names, *old), name_of(&new_names, new));
+        }
+        assert!(old_squads.contains(&Some(moved as i64)), "a squad starts on it");
+    }
+
+    #[test]
+    fn moving_a_folder_keeps_every_objective_in_its_folder() {
+        let Some(mut tag) = m10() else { return };
+        let count = obj::objective_count(&tag);
+        let folder_names = |tag: &TagFile| {
+            (0..count).map(|o| obj::objective_folder(tag, o).and_then(|f| obj::editor_folder_name(tag, f))).collect::<Vec<_>>()
+        };
+        let before = folder_names(&tag);
+        let folders = obj::objective_folders(&tag);
+        let (first, last) = (folders[0], *folders.last().unwrap());
+        let first_name = obj::editor_folder_name(&tag, first);
+        let mut state = ObjectivesViewState { active: true, ..Default::default() };
+        apply_drop(&mut tag, &mut state, ListDrop::Folder { f: first, before: last + 1 });
+        assert_eq!(folder_names(&tag), before);
+        let after = obj::objective_folders(&tag);
+        assert_eq!(obj::editor_folder_name(&tag, *after.last().unwrap()), first_name, "listed last now");
+    }
+
+    /// Dragging objectives in the list: the drawn page queues the reorder
+    /// (and the folder, when it lands in another).
+    #[test]
+    fn dragging_an_objective_in_the_list_moves_it() {
+        let Some(tag) = m10() else { return };
+        let mut state = ObjectivesViewState { active: true, objective: 13, ..Default::default() };
+        let ctx = egui::Context::default();
+        let name_at = |painted: &[egui::epaint::ClippedShape], want: &str| {
+            painted.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == want => Some(text.pos + text.galley.size() / 2.0),
+                _ => None,
+            })
+        };
+        let (_, painted) = run_painted(&ctx, &tag, &mut state, vec![Vec::new(); 2], egui::Modifiers::NONE, (TaskDensity::Standard, true, true));
+        let from = name_at(&painted, "obj_3kiva_air_cov").expect("the dragged objective");
+        // Into the top half of the first objective of the first folder.
+        let to = name_at(&painted, "obj_1stbowl_hum").expect("the target") - egui::vec2(0.0, 5.0);
+        let mut queued = None;
+        with_test_edit_context(|edit| {
+            edit.group_tag = SCENARIO_GROUP;
+            edit.game = Some(GameId::HaloReach);
+            edit.structure_locked = false;
+            for (frame, events) in drag(from, to).into_iter().enumerate() {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 1100.0))),
+                    time: Some(frame as f64 / 60.0),
+                    events,
+                    ..Default::default()
+                };
+                crate::app::run_ui_test(&ctx, input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| draw_objectives_page(ui, &tag, &mut state, edit));
+                });
+            }
+            queued = Some((edit.ops.objective_ops.clone(), edit.ops.block_ops.clone()));
+        });
+        let (objective_ops, block_ops) = queued.unwrap();
+        let first = (0..obj::objective_count(&tag)).find(|&o| string_id(&obj::objective(&tag, o).unwrap(), "name") == "obj_1stbowl_hum").unwrap();
+        assert_eq!(edits(&objective_ops), vec![ObjectiveEdit::SetFolder { folder: obj::objective_folder(&tag, first) }]);
+        let [BlockOp { path, kind: BlockEdit::Reorder { order } }] = block_ops.as_slice() else { panic!("one reorder, got {}", block_ops.len()) };
+        assert_eq!(path, obj::OBJECTIVES_BLOCK);
+        let at = order.iter().position(|&o| o == 13).unwrap();
+        assert_eq!(order[at + 1], first, "in front of it");
+        assert_eq!(state.objective, at, "the page follows it");
+    }
+
     #[test]
     fn new_folder_is_created_and_shown() {
         let Some(tag) = m10() else { return };
@@ -4292,7 +4706,7 @@ mod tests {
     /// A task's flag badges sit at its Task cell's right end, past its
     /// name, inside the cell: m10's tasks_4 shows L+ then X.
     #[test]
-    fn flag_badges_sit_at_the_task_cells_right_end() {
+    fn flag_badges_sit_centred_in_the_flags_column() {
         let Some(tag) = m10() else { return };
         let mut state = ObjectivesViewState { active: true, objective: 13, ..Default::default() };
         let (_, painted) = run_painted(&egui::Context::default(), &tag, &mut state, vec![Vec::new(); 2], egui::Modifiers::NONE, (TaskDensity::Standard, true, true));
@@ -4300,19 +4714,23 @@ mod tests {
         let objective = root.field(obj::OBJECTIVES_BLOCK).unwrap().as_block().unwrap().element(13).unwrap();
         let tasks = objective.field("tasks").unwrap().as_block().unwrap();
         let t = (0..tasks.len()).find(|&t| string_id(&tasks.element(t).unwrap(), "name") == "tasks_4").unwrap();
-        let cell = state.rows.iter().find(|row| row.0 == t).unwrap().2;
-        let label = |want: &str| {
-            painted.iter().find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.job.text == want && cell.y_range().contains(text.pos.y) => Some(text.pos.x),
+        let row = state.rows.iter().find(|row| row.0 == t).unwrap().1;
+        let cell = ColumnLayout::full(true).rects(row)[FLAGS_COLUMN].unwrap();
+        let badges: Vec<egui::Rect> = painted
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if matches!(text.galley.job.text.as_str(), "L+" | "X") && cell.y_range().contains(text.pos.y) => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                }
                 _ => None,
             })
-        };
-        let (on, x) = (label("L+").expect("L+"), label("X").expect("X"));
-        assert!(on < x && x < cell.right(), "{on} {x} {cell:?}");
-        assert!(on > cell.center().x, "right-aligned");
-        // The name keeps its place after the priority, short of the badges.
-        let (priority, name) = (label("100").expect("its priority"), label("tasks_4").expect("its name"));
-        assert!(priority < name && name < on, "{priority} {name} {on}");
+            .collect();
+        assert_eq!(badges.len(), 2, "L+ and X");
+        let (left, right) = (badges[0].left().min(badges[1].left()), badges[0].right().max(badges[1].right()));
+        assert!(cell.left() < left && right < cell.right(), "{left} {right} {cell:?}");
+        assert!(((left + right) / 2.0 - cell.center().x).abs() < 4.0, "centred: {left} {right} {cell:?}");
+        // Four badges, the most a task carries at once, fit the column.
+        assert!(4.0 * FLAG_BADGE_SIZE + 3.0 * FLAG_BADGE_GAP < cell.width());
     }
 
     fn click(pos: egui::Pos2) -> Vec<Vec<egui::Event>> {
