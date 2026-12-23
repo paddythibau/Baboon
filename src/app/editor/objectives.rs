@@ -624,6 +624,42 @@ fn plan_drop(tree: &TaskTree, tasks: &[usize], target: usize, spot: DropSpot, op
     Some(edits)
 }
 
+/// How far left of a row's name, per level, the pointer goes to drop or
+/// insert one level further out where groups end.
+const LEVEL_PICK: f32 = 24.0;
+
+/// The tasks a gap below `task` (whose children don't show) ends, innermost
+/// first: `task` itself, then each parent `task`'s run of last children
+/// ends. A drop or insert there can land after any of them, on its level.
+fn group_ends(tree: &TaskTree, task: usize) -> Vec<usize> {
+    let mut ends = vec![task];
+    let mut current = task;
+    while let Some(parent) = tree.node(current).and_then(|node| node.parent) {
+        if tree.children(Some(parent)).last() != Some(&current) {
+            break;
+        }
+        ends.push(parent);
+        current = parent;
+    }
+    ends
+}
+
+/// Which of `levels` (innermost first) the pointer at `x` picks below a row
+/// whose name starts at `name_left`: the innermost while it is over the
+/// name or right of it, then one level out for each `LEVEL_PICK` further
+/// left.
+fn picked_level(levels: usize, x: f32, name_left: f32) -> usize {
+    if levels <= 1 || x >= name_left {
+        return 0;
+    }
+    (((name_left - x) / LEVEL_PICK).floor() as usize + 1).min(levels - 1)
+}
+
+/// Where a row at `depth` in `rect` starts its name, for [`picked_level`].
+fn name_left(rect: egui::Rect, depth: usize) -> f32 {
+    rect.left() + (depth + 1) as f32 * BAR_STEP + DISCLOSURE_WIDTH
+}
+
 /// The Tag Fields | Objectives tabs over a scenario.
 pub(in crate::app) fn draw_objectives_tabs(ui: &mut Ui, state: &mut ObjectivesViewState) {
     draw_preview_panel_toggle(ui, &mut state.active, false, true, "AI Objectives", ButtonIcon::Objectives);
@@ -2095,13 +2131,23 @@ fn draw_tasks(
                 }
             }
             BoxPart::Body => {
+                // Clicks on the card's empty parts (its padding, the column
+                // header, the gaps between rows and the room below them, but
+                // not the toolbar or footer) select nothing: registered
+                // first, so every row and control over it takes its own.
+                let card = ui.max_rect();
+                let footer_top = card.bottom() - FOOTER_HEIGHT - ui.spacing().item_spacing.y;
+                let margin = foundation_body_margin_x();
+                let blank = egui::Rect::from_min_max(card.min - egui::vec2(margin, 8.0), egui::pos2(card.right() + margin, footer_top));
+                let blank = ui.interact(blank, edit.widget_id(("objective_tasks_blank", state.objective)), Sense::click());
                 if state.keyboard && edit.editable && !state.typing && !ui.ctx().egui_wants_keyboard_input() {
                     handle_keys(ui, tag, &tree, state, edit, structural);
                 }
+                escape_deselects(ui, state, blank.contains_pointer());
                 ui.add_space(4.0);
                 // Only the table scrolls: the footer stays at the page's end.
                 // The card's own bottom margin is below the footer already.
-                let height = (ui.available_height() - FOOTER_HEIGHT - ui.spacing().item_spacing.y).max(0.0);
+                let height = (footer_top - ui.cursor().top()).max(0.0);
                 // Into the card's right margin, so the table's scroll bar
                 // runs down the card's edge; the card itself keeps its size.
                 let body = ui.available_rect_before_wrap();
@@ -2110,6 +2156,10 @@ fn draw_tasks(
                 let columns = ColumnLayout::sized(kungfu, state.shown_widths());
                 draw_task_table(&mut wide, rect.size(), &root, &table, columns, state, edit);
                 ui.advance_cursor_after_rect(rect.with_max_x(body.right()));
+                if blank.clicked() && !egui::DragAndDrop::has_any_payload(ui.ctx()) {
+                    state.clear_selection();
+                    state.keyboard = true;
+                }
                 apply_task_action(tag, &tree, state, edit);
                 draw_tasks_footer(ui, &tree, state, edit);
             }
@@ -2125,6 +2175,7 @@ fn draw_tasks(
     if state.keyboard && edit.editable && !state.typing && !ui.ctx().egui_wants_keyboard_input() {
         handle_keys(ui, tag, &tree, state, edit, structural);
     }
+    escape_deselects(ui, state, ui.ui_contains_pointer());
     ui.add_space(4.0);
     // The floating window: the fields beside the table while both fit,
     // else below it.
@@ -2593,6 +2644,27 @@ fn handle_keys(
         }
         Some(Shortcut::Deselect) => state.clear_selection(),
         _ => {}
+    }
+}
+
+/// Escape, with the pointer over the tasks (`over`) or after a click on
+/// them, and nothing being typed: ends a copy or cut first, then selects
+/// nothing. [`handle_keys`] takes it first when it runs.
+fn escape_deselects(ui: &Ui, state: &mut ObjectivesViewState, over: bool) {
+    if state.typing || ui.ctx().egui_wants_keyboard_input() || !(over || state.keyboard) {
+        return;
+    }
+    if state.picked_tasks().is_empty() && state.marked.is_none() {
+        return;
+    }
+    if !ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return;
+    }
+    if state.marked.is_some() {
+        state.marked = None;
+        state.clipboard = None;
+    } else {
+        state.clear_selection();
     }
 }
 
@@ -3193,7 +3265,13 @@ fn draw_task_row(
             })
         });
         let extend = modifiers.command || modifiers.shift;
-        if row_response.clicked() && modifiers.shift {
+        // egui gives a row clicks a few points past its edges; one in the
+        // gap between rows is a click on blank space, which selects nothing.
+        let in_gap = row_response.clicked() && row_response.interact_pointer_pos().is_some_and(|p| !band.contains(p));
+        if in_gap {
+            state.clear_selection();
+            state.keyboard = true;
+        } else if row_response.clicked() && modifiers.shift {
             // A run of rows from the anchor to this one, as drawn; with
             // Ctrl too, added to what is selected.
             let anchor = state.anchor.unwrap_or(t);
@@ -3420,15 +3498,17 @@ fn draw_task_row(
     }
 }
 
-/// A line between two rows that inserts a new task there: into `parent`'s
-/// list at `at`, drawn from the depth it would land at.
-#[derive(Clone, Copy, Debug)]
+/// A line between two rows that inserts a new task there. Each of
+/// `levels` (innermost first; more than one where groups end) is a place
+/// the task can go, `(left, parent, at)`: into `parent`'s list at `at`, the
+/// line drawn from `left`. The pointer's left-right place picks one, by
+/// where the row above starts its name (`name_left`).
+#[derive(Clone, Debug)]
 struct InsertSpot {
     y: f32,
-    left: f32,
     right: f32,
-    parent: Option<usize>,
-    at: usize,
+    name_left: f32,
+    levels: Vec<(f32, Option<usize>, usize)>,
 }
 
 /// The insert lines around a row: below it, and above it when it is the
@@ -3439,35 +3519,75 @@ fn find_insert_spots(rect: egui::Rect, gap: f32, row: RowContext<'_>, state: &mu
     let parent = tree.node(task).and_then(|n| n.parent);
     let place = tree.children(parent).iter().position(|&t| t == task).unwrap_or(0);
     let left = |at_depth: usize| rect.left() + (at_depth + 1) as f32 * BAR_STEP;
-    let spot = |y, at_depth, parent, at| InsertSpot { y, left: left(at_depth), right: rect.right(), parent, at };
+    let spot = |y, levels| InsertSpot { y, right: rect.right(), name_left: name_left(rect, depth), levels };
     if index == 0 {
-        state.insert_spots.push(spot(rect.top() - gap / 2.0, depth, parent, place));
+        state.insert_spots.push(spot(rect.top() - gap / 2.0, vec![(left(depth), parent, place)]));
     }
     let open_children = !tree.children(Some(task)).is_empty() && !state.collapsed.contains(&task);
-    state.insert_spots.push(if open_children {
-        spot(rect.bottom() + gap / 2.0, depth + 1, Some(task), 0)
+    let levels = if open_children {
+        vec![(left(depth + 1), Some(task), 0)]
     } else {
-        spot(rect.bottom() + gap / 2.0, depth, parent, place + 1)
-    });
+        // After the row, or after each group it ends.
+        group_ends(tree, task)
+            .into_iter()
+            .enumerate()
+            .map(|(out, end)| {
+                let parent = tree.node(end).and_then(|n| n.parent);
+                let place = tree.children(parent).iter().position(|&t| t == end).unwrap_or(0);
+                (left(depth - out), parent, place + 1)
+            })
+            .collect()
+    };
+    state.insert_spots.push(spot(rect.bottom() + gap / 2.0, levels));
 }
 
 /// The insert lines between rows: hovered, a green line with a plus where
 /// the task would land, in the drop line's place; clicked, a new task
 /// there, selected.
 fn draw_insert_spots(ui: &Ui, objective: usize, tree: &TaskTree, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>) {
-    // Not while a task is being dragged: the drop line has the gap then.
+    // Within the rows' insets, clear of their controls, from the outermost
+    // level's start.
+    let half = edit.task_density.inset().clamp(2.0, INSERT_HOTSPOT);
+    let hotspot = |spot: &InsertSpot| {
+        // Where a gap takes more than one level, out to the outermost's
+        // block, for the pointer to pick it there.
+        let reach = if spot.levels.len() > 1 { BAR_STEP } else { INSERT_RADIUS };
+        let left = spot.levels.last().map_or(spot.right, |level| level.0);
+        egui::Rect::from_min_max(egui::pos2(left - reach, spot.y - half), egui::pos2(spot.right, spot.y + half))
+    };
+    // Only with Alt (Option on a Mac) held, so the gaps between rows are
+    // otherwise just space to click away from the selection; and not while a
+    // task is being dragged, when the drop line has the gap.
     if egui::DragAndDrop::has_any_payload(ui.ctx()) {
         state.insert_spots.clear();
         return;
     }
-    // Within the rows' insets, clear of their controls.
-    let half = edit.task_density.inset().clamp(2.0, INSERT_HOTSPOT);
-    for (n, InsertSpot { y, left, right, parent, at }) in std::mem::take(&mut state.insert_spots).into_iter().enumerate() {
-        let hotspot = egui::Rect::from_min_max(egui::pos2(left - INSERT_RADIUS, y - half), egui::pos2(right, y + half));
+    if !ui.input(|i| i.modifiers.alt) {
+        // Over a gap, the hint line says how.
+        let pointer = ui.ctx().pointer_hover_pos().filter(|&p| ui.clip_rect().contains(p));
+        if pointer.is_some_and(|p| state.insert_spots.iter().any(|spot| hotspot(spot).contains(p))) {
+            state.hint_next = Some(if cfg!(target_os = "macos") {
+                "Hold Option and click to insert a task here"
+            } else {
+                "Hold Alt and click to insert a task here"
+            });
+        }
+        state.insert_spots.clear();
+        return;
+    }
+    for (n, spot) in std::mem::take(&mut state.insert_spots).into_iter().enumerate() {
+        let hotspot = hotspot(&spot);
         let id = edit.widget_id(("objective_insert", objective, n));
         let response = ui.interact(hotspot, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let x = response.hover_pos().or(response.interact_pointer_pos()).map_or(spot.right, |p| p.x);
+        let Some(&(left, parent, at)) = spot.levels.get(picked_level(spot.levels.len(), x, spot.name_left)) else { continue };
+        let (y, right) = (spot.y, spot.right);
         if response.hovered() {
-            state.hint_next = Some("Click to insert a new task here");
+            state.hint_next = Some(if spot.levels.len() > 1 {
+                "Click to insert a new task here; move left or right to pick its level"
+            } else {
+                "Click to insert a new task here"
+            });
             let color = crate::app::ui_kit::good_news();
             let painter = ui.painter();
             painter.hline(left..=right, y, egui::Stroke::new(2.0, color));
@@ -3562,8 +3682,9 @@ struct TieSeam {
 /// click would make the two tasks (joined, or broken apart), matching the
 /// menu's entries.
 fn draw_tie_seams(ui: &Ui, objective: usize, table_left: f32, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>) {
-    // Not while a task is being dragged: the gap is then a drop target.
-    if egui::DragAndDrop::has_any_payload(ui.ctx()) {
+    // Not while a task is being dragged, nor with Alt held: the gap is then
+    // a drop target, or an insert line whose level the pointer picks there.
+    if egui::DragAndDrop::has_any_payload(ui.ctx()) || ui.input(|i| i.modifiers.alt) {
         state.seams.clear();
         state.spans.clear();
         return;
@@ -3668,9 +3789,6 @@ fn handle_drop(
     // Every selected task when the dragged one is among them; not into
     // any of them or anything under them.
     let moving = moving_tasks(tree, &state.picked_tasks(), drag.task);
-    if moving.iter().any(|&t| tree.is_within(target, t)) {
-        return;
-    }
     let fraction = (pointer.y - rect.top()) / rect.height().max(1.0);
     let spot = if fraction < 0.3 {
         DropSpot::Before
@@ -3680,6 +3798,21 @@ fn handle_drop(
         DropSpot::Onto
     };
     let open_children = !tree.children(Some(target)).is_empty() && !state.collapsed.contains(&target);
+    // Below the last of a group's rows, the pointer's left-right place
+    // picks the level: after the row itself, or after a group it ends.
+    let (target, depth) = if spot == DropSpot::After && !open_children {
+        let ends = group_ends(tree, target);
+        let out = picked_level(ends.len(), pointer.x, name_left(rect, depth));
+        if ends.len() > 1 {
+            state.hint_next = Some("Move left or right to pick the level it lands on");
+        }
+        (ends[out], depth - out)
+    } else {
+        (target, depth)
+    };
+    if moving.iter().any(|&t| tree.is_within(target, t)) {
+        return;
+    }
     let stroke = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
     // A line between rows starts at the depth the task would land at, with a
     // dot there, so the end of a child list and the next task further out
@@ -4850,6 +4983,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_pointer_picks_the_level_left_of_the_name() {
+        assert_eq!(picked_level(1, 0.0, 100.0), 0, "one level only");
+        assert_eq!(picked_level(3, 150.0, 100.0), 0, "over the name");
+        assert_eq!(picked_level(3, 99.0, 100.0), 1);
+        assert_eq!(picked_level(3, 100.0 - LEVEL_PICK - 1.0, 100.0), 2);
+        assert_eq!(picked_level(3, 0.0, 100.0), 2, "no further out than there are levels");
+    }
+
+    /// Below a group's last child (tasks_3, under gate_banshees), a drop or
+    /// an insert lands in the group with the pointer over the names, and
+    /// after the group, on gate_banshees's level, with it left of them.
+    #[test]
+    fn the_end_of_a_group_takes_either_level() {
+        let Some(tag) = m10() else { return };
+        let mut state = page_on_airsupport_cov();
+        run(&tag, &mut state, vec![Vec::new(); 2]);
+        let tree = obj::read_task_tree(obj::objective(&tag, 2).unwrap()).unwrap();
+        assert_eq!(tree.children(Some(2)).last(), Some(&3), "tasks_3 ends gate_banshees's group");
+        // Between children (below tasks_4, with tasks_3 after it), only the
+        // group's own level: a task there on gate_banshees's level would
+        // look as if it took tasks_3 over.
+        assert_eq!(group_ends(&tree, 4), vec![4]);
+        assert_eq!(group_ends(&tree, 3), vec![3, 2]);
+        let (row, name) = rects(&state, 3);
+        let (below, _) = rects(&state, 0);
+        let gap = (row.bottom() + below.top()) / 2.0;
+        let inner = egui::pos2(name.center().x, row.bottom() - 2.0);
+        let outer = egui::pos2(row.left() + 2.0, row.bottom() - 2.0);
+        let from = rects(&state, 1).1.center();
+        for (to, parent, at) in [(inner, Some(2), 2), (outer, None, 1)] {
+            let mut state = page_on_airsupport_cov();
+            run(&tag, &mut state, vec![Vec::new(); 2]);
+            let ops = run(&tag, &mut state, drag(from, to));
+            assert_eq!(ops.last().map(|op| op.edit.clone()), Some(ObjectiveEdit::DropBetween { task: 1, parent, at }), "drop at {to:?}");
+        }
+        for (x, parent, at) in [(inner.x, Some(2), 2), (outer.x, None, 1)] {
+            let mut state = page_on_airsupport_cov();
+            run(&tag, &mut state, vec![Vec::new(); 2]);
+            let ops = run_held(&tag, &mut state, quick_click(egui::pos2(x, gap)), egui::Modifiers::ALT).0;
+            assert_eq!(edits(&ops), vec![ObjectiveEdit::AddTask { parent, at }], "insert at {x}");
+        }
+    }
+
     /// The line showing where a dragged task would land between two rows
     /// is painted after both, so the lower row's fill never covers half of
     /// it, whichever row's edge the pointer is over.
@@ -5123,8 +5300,9 @@ mod tests {
         assert_eq!(state.selected, None, "the gap is not part of either row");
     }
 
-    /// The line between two rows, past the priority blocks, inserts a new
-    /// task there: below tasks_4, in its parent's list, and selects it.
+    /// With Alt held, the line between two rows, past the priority blocks,
+    /// inserts a new task there: below tasks_4, in its parent's list, and
+    /// selects it.
     #[test]
     fn clicking_between_rows_inserts_a_task_there() {
         let Some(tag) = m10() else { return };
@@ -5133,12 +5311,50 @@ mod tests {
         let (upper, _) = rects(&state, 4);
         let (lower, _) = rects(&state, 3);
         let between = egui::pos2(upper.center().x, (upper.bottom() + lower.top()) / 2.0);
-        let ops = run(&tag, &mut state, quick_click(between));
+        let ops = run_held(&tag, &mut state, quick_click(between), egui::Modifiers::ALT).0;
         let tree = obj::read_task_tree(obj::objective(&tag, 2).unwrap()).unwrap();
         let parent = tree.node(4).and_then(|n| n.parent);
         let at = tree.children(parent).iter().position(|&t| t == 4).unwrap() + 1;
         assert_eq!(edits(&ops), vec![ObjectiveEdit::AddTask { parent, at }]);
         assert_eq!(state.selected, Some(tree.len()), "the new task is selected");
+    }
+
+    /// Without Alt the gap between rows inserts nothing: like the card's
+    /// padding, a click there selects nothing.
+    #[test]
+    fn clicks_on_the_tables_empty_parts_select_nothing() {
+        let Some(tag) = m10() else { return };
+        let mut state = page_on_airsupport_cov();
+        // Spaced rows, so there is a gap between them.
+        let spaced = |state: &mut ObjectivesViewState, frames| {
+            run_painted(&egui::Context::default(), &tag, state, frames, egui::Modifiers::NONE, (TaskDensity::Standard, true, true)).0.0
+        };
+        spaced(&mut state, vec![Vec::new(); 2]);
+        let (upper, _) = rects(&state, 4);
+        let (lower, _) = rects(&state, 3);
+        assert!(lower.top() - upper.bottom() > 2.0, "a gap");
+        let between = egui::pos2(upper.center().x, (upper.bottom() + lower.top()) / 2.0);
+        let padding = egui::pos2(upper.left() - 8.0, upper.center().y);
+        for blank in [between, padding] {
+            state.select_only(4);
+            let ops = spaced(&mut state, quick_click(blank));
+            assert!(ops.is_empty(), "nothing inserted at {blank:?}");
+            assert_eq!(state.selected, None, "deselected at {blank:?}");
+        }
+    }
+
+    /// Escape selects nothing with the pointer over the table, without a
+    /// click on a row first.
+    #[test]
+    fn escape_over_the_table_selects_nothing() {
+        let Some(tag) = m10() else { return };
+        let mut state = page_on_airsupport_cov();
+        run(&tag, &mut state, vec![Vec::new(); 2]);
+        let (row, _) = rects(&state, 4);
+        state.select_only(4);
+        state.keyboard = false;
+        run(&tag, &mut state, vec![vec![egui::Event::PointerMoved(row.center())], vec![key(egui::Key::Escape, egui::Modifiers::NONE)], Vec::new()]);
+        assert_eq!(state.selected, None);
     }
 
     /// Several moving tasks land together, in the table's order: above a
