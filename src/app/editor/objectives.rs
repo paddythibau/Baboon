@@ -242,6 +242,10 @@ pub(in crate::app) struct ObjectivesViewState {
     /// so the objectives tree shows the folders objectives are in, and these
     /// while they are still empty.
     new_folders: Vec<usize>,
+    /// The objective showing, by name, while a drag in the list moves it:
+    /// the move lands at the end of the frame, so the page goes on showing
+    /// its old index until then and finds it by name next frame.
+    follow: Option<String>,
     /// Where each task's row and name were drawn last frame, for tests to
     /// point at.
     #[cfg(test)]
@@ -776,6 +780,16 @@ pub(in crate::app) fn draw_objectives_page(
     };
     let objectives_path = append_field_path_for("", &objectives_field);
     let count = obj::objective_count(tag);
+    if let Some(name) = state.follow.take()
+        && let Some(o) = (0..count).find(|&o| obj::objective(tag, o).is_some_and(|objective| string_id(&objective, "name") == name))
+        && o != state.objective
+    {
+        // Its tasks, their folds and the selection are the same ones.
+        if state.collapsed_for.0 == state.objective {
+            state.collapsed_for.0 = o;
+        }
+        state.objective = o;
+    }
     state.objective = state.objective.min(count.saturating_sub(1));
 
     state.compact = false;
@@ -931,10 +945,13 @@ fn apply_list_drop(tag: &TagFile, state: &mut ObjectivesViewState, edit: &mut Fi
     let moved = |old: usize| order.iter().position(|&x| x == old).unwrap_or(old);
     match dropped {
         ListDrop::Objective { .. } => {
-            state.objective = moved(state.objective);
+            // Followed by name once the move lands (next frame); this frame
+            // still draws the old order.
+            if moved(state.objective) != state.objective {
+                state.follow = obj::objective(tag, state.objective).map(|objective| string_id(&objective, "name"));
+            }
             state.renaming = None;
             state.renaming_objective = None;
-            state.script_draft = None;
             state.script_popout = None;
         }
         ListDrop::Folder { .. } => {
@@ -987,12 +1004,16 @@ fn draw_folders(
     action: &mut Option<(usize, ObjectiveAction)>,
 ) {
     let folders = tree_folders(tag, state);
+    let mut seen: HashMap<String, usize> = HashMap::new();
     for &f in &folders {
         let name = obj::editor_folder_name(tag, f).unwrap_or_default();
+        let nth = seen.entry(name.clone()).or_default();
+        let key = (name.clone(), *nth);
+        *nth += 1;
         let members: Vec<usize> = (0..count).filter(|&o| obj::objective_folder(tag, o) == Some(f)).collect();
         let name = if name.is_empty() { format!("folder {f}") } else { name };
         let last = members.last().copied();
-        folder_entry(ui, (f, last), &name, (structural, rows), |ui, rows| {
+        folder_entry(ui, (f, last), (&name, &key), (structural, rows), |ui, rows| {
             for &o in &members {
                 objective_entry(ui, tag, state, (o, Some(f)), (structural, rows), action);
             }
@@ -1015,7 +1036,8 @@ fn draw_folders(
 /// would land and, once it is let go, say so.
 fn list_drag(ui: &Ui, rows: &[ListRow]) -> Option<ListDrop> {
     let drag = egui::DragAndDrop::payload::<ListDrag>(ui.ctx())?;
-    let pointer = ui.ctx().pointer_interact_pos()?;
+    // Rows scrolled out of view are under the card's header and edges.
+    let pointer = ui.ctx().pointer_interact_pos().filter(|&pointer| ui.clip_rect().contains(pointer))?;
     let (dropped, mark) = plan_list_drop(rows, *drag, pointer, ui.spacing().item_spacing.y)?;
     let stroke = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
     match mark {
@@ -1040,12 +1062,13 @@ fn list_drag(ui: &Ui, rows: &[ListRow]) -> Option<ListDrop> {
 fn folder_entry(
     ui: &mut Ui,
     (f, last): (usize, Option<usize>),
-    name: &str,
+    (name, key): (&str, &(String, usize)),
     (structural, rows): (bool, &mut Vec<ListRow>),
     contents: impl FnOnce(&mut Ui, &mut Vec<ListRow>),
 ) {
-    // Open or shut by name, so a folder keeps it when folders move.
-    let id = ui.make_persistent_id(("objective_folder", name));
+    // Open or shut by name (and which of that name it is), so a folder
+    // keeps it when folders move.
+    let id = ui.make_persistent_id(("objective_folder", key));
     let mut folder = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
     let sense = if structural { Sense::click_and_drag() } else { Sense::click() };
     let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), sense);
@@ -2524,9 +2547,9 @@ fn task_menu(ui: &mut Ui, state: &mut ObjectivesViewState, structural: bool, any
         state.task_action = Some(action);
         ui.close();
     };
-    // With tasks copied or cut, the Insert entries put those in, as the
-    // Strings table's row menu does.
-    let held = state.clipboard.as_ref().map_or(0, |copies| copies.0.len());
+    // With tasks copied or cut (and still marked), the Insert entries put
+    // those in, as the Strings table's row menu does.
+    let held = if state.marked.is_some() { state.clipboard.as_ref().map_or(0, |copies| copies.0.len()) } else { 0 };
     if held > 0 {
         let kind = if state.marked.as_ref().is_some_and(|mark| mark.cut) { "Cut" } else { "Copied" };
         let tasks = if held == 1 { format!("{kind} Task") } else { format!("{held} {kind} Tasks") };
@@ -3511,7 +3534,7 @@ fn handle_drop(
     let Some(pointer) = ui.ctx().pointer_interact_pos() else { return };
     // The gap between rows counts as the edge of the row above it.
     let reach = rect.with_max_y(rect.bottom() + ui.spacing().item_spacing.y);
-    if drag.objective != objective || !reach.contains(pointer) {
+    if drag.objective != objective || !reach.contains(pointer) || !ui.clip_rect().contains(pointer) {
         return;
     }
     // Every selected task when the dragged one is among them; not into
@@ -4323,7 +4346,10 @@ mod tests {
         apply_drop(&mut tag, &mut state, ListDrop::Objective { o: moved, before: 0, folder: Some(folder) });
         let new_names = names(&tag);
         assert_eq!(new_names[0], old_names[moved]);
-        assert_eq!(state.objective, 0, "the page follows it");
+        assert_eq!(state.follow.as_deref(), Some(old_names[moved].as_str()));
+        assert_eq!(state.objective, moved, "the old order draws until the move lands");
+        run(&tag, &mut state, vec![Vec::new()]);
+        assert_eq!(state.objective, 0, "then the page follows it");
         assert_eq!(obj::objective_folder(&tag, 0), folder);
         // Every squad still starts on the objective it named.
         let name_of = |names: &[String], o: Option<i64>| o.and_then(|o| usize::try_from(o).ok()).and_then(|o| names.get(o).cloned());
@@ -4393,7 +4419,9 @@ mod tests {
         assert_eq!(path, obj::OBJECTIVES_BLOCK);
         let at = order.iter().position(|&o| o == 13).unwrap();
         assert_eq!(order[at + 1], first, "in front of it");
-        assert_eq!(state.objective, at, "the page follows it");
+        assert_eq!(order[at], 13);
+        // The test's tag never takes the move, so the page stays on it.
+        assert_eq!(state.objective, 13);
     }
 
     #[test]
