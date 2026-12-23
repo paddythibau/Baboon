@@ -621,12 +621,7 @@ fn draw_bitmap_selection_controls(
 }
 
 fn draw_bitmap_header_separator(ui: &mut Ui) {
-    let (separator_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, BUTTON_HEIGHT), Sense::hover());
-    ui.painter().vline(
-        separator_rect.center().x,
-        separator_rect.y_range(),
-        Stroke::new(1.0_f32, foundation_group_edge()),
-    );
+    crate::app::ui_kit::toolbar_divider(ui);
 }
 
 fn draw_bitmap_index_control(
@@ -849,7 +844,7 @@ fn draw_bitmap_camera_menu(ui: &mut Ui, preview: &mut BitmapPreviewState, has_se
     const ZOOM_SETTINGS_WIDTH: f32 = 240.0;
     right_aligned_icon_text_dropdown_button(
         ui,
-        ButtonIcon::Find,
+        ButtonIcon::Zoom,
         &label,
         ZOOM_SETTINGS_WIDTH,
         |ui| {

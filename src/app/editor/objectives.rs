@@ -18,6 +18,7 @@ use blam_tags::objectives::{self as obj, TaskTree};
 use crate::app::ui_kit::checkbox::CheckboxUi as _;
 use crate::app::editor::fields::{BoxPart, draw_foundation_card};
 use std::collections::{HashMap, HashSet};
+use crate::app::prefs::TaskDensity;
 
 const SCENARIO_GROUP: u32 = u32::from_be_bytes(*b"scnr");
 const OBJECTIVE_LIST_WIDTH: f32 = 244.0;
@@ -45,19 +46,33 @@ const NAME_FIELD_WIDTH: f32 = 220.0;
 /// The column a parent's chevron sits in; childless rows keep it empty, so
 /// names on one level line up.
 const DISCLOSURE_WIDTH: f32 = 16.0;
-/// A task row's height: roomy, as the Strings Editor's rows are.
+/// A task row's height at the Default density: roomy, as the Strings
+/// Editor's rows are. Also the objective list's least height.
 const ROW_HEIGHT: f32 = 34.0;
-/// The space between a task row's box and the controls in it, above and
-/// below.
+/// The space between a header's box and the controls in it, above and
+/// below: a task row's at the Default density.
 const ROW_INSET: f32 = 5.0;
 /// The height of a task row's controls: the row less its insets, so they sit
 /// inside its box.
 const CONTROL_HEIGHT: f32 = ROW_HEIGHT - 2.0 * ROW_INSET;
+/// A task row's height at `density`: its controls, and the room it leaves
+/// above and below them.
+fn task_row_height(density: TaskDensity) -> f32 {
+    CONTROL_HEIGHT + 2.0 * density.inset()
+}
+
 /// The space between a task row's last column and the right of its box.
 const ROW_END_PAD: f32 = 6.0;
 /// The space between two task rows: none, a line under each parting them,
 /// as in the Strings Editor.
 const ROW_GAP: f32 = 0.0;
+/// The gap between rows in the View menu's Spaced rows.
+const SPACED_ROW_GAP: f32 = 4.0;
+
+/// The gap between task rows: none while banded, a little while spaced.
+fn row_gap(spaced: bool) -> f32 {
+    if spaced { SPACED_ROW_GAP } else { ROW_GAP }
+}
 /// The selected task's fields, to the right of the task table.
 const PROPERTIES_MIN_WIDTH: f32 = 320.0;
 /// The task fields panel's width beside the table in the 3D view's window.
@@ -145,6 +160,12 @@ pub(in crate::app) struct ObjectivesViewState {
     /// Tasks copied with Ctrl+C, for Ctrl+V into any objective of this
     /// scenario.
     clipboard: Option<CopiedTasks>,
+    /// The copied or cut tasks, marked with marching ants until they are
+    /// pasted (a cut) or Escape ends it.
+    marked: Option<ClipMark>,
+    /// The marked rows drawn this frame, outlined once every row is so the
+    /// next row's fill never covers the outline.
+    mark_rects: Vec<egui::Rect>,
     /// What the pointer is over this frame that the hint line explains (a
     /// gap between two blocks), shown next frame.
     hint: Option<&'static str>,
@@ -152,6 +173,9 @@ pub(in crate::app) struct ObjectivesViewState {
     /// The clickable gaps between priority blocks the rows found, handled
     /// once every row is drawn so the row below never covers one.
     seams: Vec<TieSeam>,
+    /// Each task's own piece of its priority block, by task, as drawn this
+    /// frame: what a hovered chain chip outlines.
+    spans: HashMap<usize, egui::Rect>,
     /// The bottom of the last task row drawn: a click in the table below it
     /// selects nothing.
     rows_bottom: f32,
@@ -159,6 +183,9 @@ pub(in crate::app) struct ObjectivesViewState {
     /// its row, the next row's fill would cover the half of a line between
     /// them that runs over it.
     drop_marker: Vec<egui::Shape>,
+    /// The lines between rows that insert a task there, found as the rows
+    /// draw and handled once every row is, like `seams`.
+    insert_spots: Vec<InsertSpot>,
     /// Tasks whose children are hidden, by block index; forgotten when the
     /// objective or its task count changes, since indices move.
     collapsed: HashSet<usize>,
@@ -192,6 +219,10 @@ pub(in crate::app) struct ObjectivesViewState {
     list_folded: bool,
     /// The Task and Conditions columns' widths on the page, once dragged.
     column_widths: [Option<f32>; 2],
+    /// Conditions' width this frame when it hasn't been dragged: as much
+    /// as lets the whole row show in the page's room, from
+    /// `CONDITIONS_FIT_MIN` to its usual width.
+    fitted_conditions: Option<f32>,
     /// A Scroll to Top (`false`) or Scroll to Bottom (`true`) to make.
     scroll_edge: Option<bool>,
     /// Whether the task table can scroll up, or down, from where it is.
@@ -279,6 +310,13 @@ impl ObjectivesViewState {
         self.script_draft = None;
     }
 
+    /// The Task and Conditions widths the page draws: as dragged, and
+    /// Conditions fitted to the room when it hasn't been.
+    fn shown_widths(&self) -> [Option<f32>; 2] {
+        let [task, conditions] = self.column_widths;
+        [task, conditions.or(self.fitted_conditions)]
+    }
+
     fn clear_selection(&mut self) {
         self.selected = None;
         self.anchor = None;
@@ -353,6 +391,24 @@ struct ObjectiveClipboard {
     from: String,
 }
 
+/// Tasks copied or cut on the page: their objective and tasks, whether a
+/// paste moves them (a cut), and the document's revision when they were
+/// marked. Any edit since moves task numbers about, so the mark (and a cut
+/// with it) ends then; the copies stay to paste.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClipMark {
+    objective: usize,
+    tasks: Vec<usize>,
+    cut: bool,
+    revision: (u64, u64),
+}
+
+impl ClipMark {
+    fn color(&self) -> egui::Color32 {
+        if self.cut { crate::app::ui_kit::clipboard_cut_mark() } else { crate::app::ui_kit::clipboard_copy_mark() }
+    }
+}
+
 fn objective_clipboard_id() -> egui::Id {
     egui::Id::NULL.with("objectives page clipboard")
 }
@@ -386,6 +442,63 @@ enum DropSpot {
     Before,
     After,
     Onto,
+}
+
+/// The tasks a drag of `dragged` moves: every selected task when it is one
+/// of several selected, else it alone. Only the tops (a task under another
+/// one moving goes with it), in the order the table shows them.
+fn moving_tasks(tree: &TaskTree, picked: &[usize], dragged: usize) -> Vec<usize> {
+    if picked.len() < 2 || !picked.contains(&dragged) {
+        return vec![dragged];
+    }
+    let tops = |t: &usize| !picked.iter().any(|&other| other != *t && tree.is_within(*t, other));
+    visible_rows(tree, &HashSet::new()).rows.into_iter().map(|(t, _)| t).filter(|t| picked.contains(t) && tops(t)).collect()
+}
+
+/// The moves that drop `tasks` (in order) at `spot` on `target`'s row: the
+/// edits to queue, worked out on a copy of the tree so each one's place
+/// counts the moves before it, as they will be made. Before a row, they
+/// land above it; after it, below it (above its first child while its
+/// children show); onto it, as its last children. `None` when the target is
+/// one of them, or under one.
+fn plan_drop(tree: &TaskTree, tasks: &[usize], target: usize, spot: DropSpot, open_children: bool) -> Option<Vec<ObjectiveEdit>> {
+    if tasks.iter().any(|&t| tree.is_within(target, t)) {
+        return None;
+    }
+    let mut sim = tree.clone();
+    let place = |sim: &TaskTree, parent: Option<usize>, task: usize| sim.children(parent).iter().position(|&t| t == task).unwrap_or(0);
+    let mut edits = Vec::with_capacity(tasks.len());
+    let mut previous = None;
+    for &task in tasks {
+        let edit = match spot {
+            DropSpot::Onto => {
+                sim.move_into(task, target).ok()?;
+                ObjectiveEdit::DropInto { task, parent: target }
+            }
+            _ => {
+                let (parent, at) = match (spot, previous) {
+                    (DropSpot::Before, _) => {
+                        let parent = sim.node(target).and_then(|n| n.parent);
+                        (parent, place(&sim, parent, target))
+                    }
+                    (_, Some(prev)) => {
+                        let parent = sim.node(prev).and_then(|n| n.parent);
+                        (parent, place(&sim, parent, prev) + 1)
+                    }
+                    (_, None) if open_children => (Some(target), 0),
+                    (_, None) => {
+                        let parent = sim.node(target).and_then(|n| n.parent);
+                        (parent, place(&sim, parent, target) + 1)
+                    }
+                };
+                sim.move_between(task, parent, at).ok()?;
+                ObjectiveEdit::DropBetween { task, parent, at }
+            }
+        };
+        previous = Some(task);
+        edits.push(edit);
+    }
+    Some(edits)
 }
 
 /// The Tag Fields | Objectives tabs over a scenario.
@@ -465,23 +578,71 @@ fn script_state(task: &blam_tags::TagStruct<'_>) -> Option<(String, ScriptState)
     Some((source, state))
 }
 
-/// Short markers for the flags Sapien shows as overlays and outlines.
-fn flag_markers(task: &blam_tags::TagStruct<'_>) -> (String, String) {
-    let mut marks = Vec::new();
-    let mut tips = Vec::new();
-    for (name, mark, tip) in [
-        ("latch ON", "L+", "Latch on: once active, stays active"),
-        ("latch OFF", "L-", "Latch off: once inactive, stays inactive"),
-        ("gate", "G", "Gate: holds no actors itself; its children do"),
-        ("single use", "1", "Single use"),
-        ("DISABLE", "X", "Disabled"),
-    ] {
-        if flag(task, "flags", name) {
-            marks.push(mark);
-            tips.push(tip);
-        }
+/// The flags the task table shows as badges: each one's flag, its badge's
+/// label and what its tooltip says.
+const FLAG_BADGES: [(&str, &str, &str); 5] = [
+    ("latch ON", "L+", "Latch on: once active, stays active"),
+    ("latch OFF", "L-", "Latch off: once inactive, stays inactive"),
+    ("gate", "G", "Gate: holds no actors itself; its children do"),
+    ("single use", "1", "Single use"),
+    ("DISABLE", "X", "Disabled"),
+];
+
+/// A flag badge's colours: its fill, edge and label.
+fn flag_badge_colors(flag: &str) -> (egui::Color32, egui::Color32, egui::Color32) {
+    use crate::app::ui_kit as kit;
+    let tinted = |color: egui::Color32| (color.gamma_multiply(FLAG_BADGE_WASH), color, color);
+    match flag {
+        "latch ON" => tinted(kit::objective_flag_latch_on()),
+        "latch OFF" => tinted(kit::objective_flag_latch_off()),
+        "single use" => tinted(kit::objective_flag_single_use()),
+        "DISABLE" => tinted(kit::objective_flag_disabled()),
+        // A gate's is neutral, as a tag's group badge is: its darker row
+        // already marks it.
+        _ => (kit::group_badge_fill(), kit::group_badge_edge(), kit::group_badge_text()),
     }
-    (marks.join(" "), tips.join("\n"))
+}
+
+/// The flags of `task` the table shows as badges, in their usual order.
+fn flag_badges<'a>(task: &'a blam_tags::TagStruct<'_>) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> + 'a {
+    FLAG_BADGES.into_iter().filter(move |(name, ..)| flag(task, "flags", name))
+}
+
+/// How strongly a flag badge's colour fills it.
+const FLAG_BADGE_WASH: f32 = 0.22;
+/// A flag badge's height, and its least width.
+const FLAG_BADGE_SIZE: f32 = 18.0;
+
+/// The space between two flag badges.
+const FLAG_BADGE_GAP: f32 = 3.0;
+
+/// A task's flags as small badges side by side at the right end of `rect`
+/// (its Task cell), each with its tooltip; several flags show together.
+/// Returns how wide they are, for the name to stop short of.
+fn draw_flag_badges(ui: &mut Ui, rect: egui::Rect, task: &blam_tags::TagStruct<'_>, id: egui::Id) -> f32 {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let gap = FLAG_BADGE_GAP;
+    let badges: Vec<_> = flag_badges(task)
+        .map(|(name, label, tip)| {
+            let (fill, edge, text) = flag_badge_colors(name);
+            let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), text);
+            let width = (galley.size().x + 8.0).max(FLAG_BADGE_SIZE);
+            (width, galley, fill, edge, tip)
+        })
+        .collect();
+    let total: f32 = badges.iter().map(|b| b.0).sum::<f32>() + gap * badges.len().saturating_sub(1) as f32;
+    let mut x = rect.right() - total;
+    let corner = ui.visuals().widgets.inactive.corner_radius;
+    for (index, (width, galley, fill, edge, tip)) in badges.into_iter().enumerate() {
+        let badge = egui::Rect::from_min_size(egui::pos2(x, rect.center().y - FLAG_BADGE_SIZE / 2.0), egui::vec2(width, FLAG_BADGE_SIZE));
+        let badge = egui::emath::GuiRounding::round_to_pixels(badge, ui.pixels_per_point());
+        let painter = ui.painter_at(rect);
+        painter.rect(badge, corner, fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        painter.galley(badge.center() - galley.size() / 2.0, galley, egui::Color32::PLACEHOLDER);
+        ui.interact(badge, id.with(index), Sense::hover()).on_hover_text(tip);
+        x += width + gap;
+    }
+    total.max(0.0)
 }
 
 /// Draw the Objectives page for `tag`.
@@ -1286,8 +1447,10 @@ fn draw_objective(
     let bars = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_outer_margin + 4.0;
     // As wide as the table's rows (narrower when the page is).
     let frame = 2.0 * CARD_MARGIN;
-    let fit = ColumnLayout::sized(kungfu, state.column_widths).row_width() + bars + frame;
-    let tasks_width = fit.min((area.width() - PANE_GAP - PROPERTIES_MIN_WIDTH).max(area.width() * 0.5));
+    let room = (area.width() - PANE_GAP - PROPERTIES_MIN_WIDTH).max(area.width() * 0.5);
+    state.fitted_conditions = ColumnLayout::fitted_conditions(kungfu, state.column_widths, room - bars - frame);
+    let fit = ColumnLayout::sized(kungfu, state.shown_widths()).row_width() + bars + frame;
+    let tasks_width = fit.min(room);
     let tasks_rect = area.with_max_x(area.left() + tasks_width);
     let fields_rect = area.with_min_x(tasks_rect.right() + PANE_GAP);
     let mut fields: Option<FieldsPane> = None;
@@ -1308,7 +1471,7 @@ fn draw_objective(
             match &fields {
                 Some(pane) => {
                     if let Some(element) = objective.field("tasks").and_then(|f| f.as_block()).and_then(|b| b.element(pane.task)) {
-                        draw_selected_task(ui, &element, &format!("{tasks_path}[{}]", pane.task), o, pane.task, state, edit);
+                        draw_selected_task(ui, &element, &format!("{tasks_path}[{}]", pane.task), (o, pane.task), state, edit, foundation_body_margin_x());
                     }
                 }
                 None => {
@@ -1376,9 +1539,15 @@ fn draw_tasks_footer(ui: &mut Ui, tree: &TaskTree, state: &mut ObjectivesViewSta
     };
     add(format!("{count} {noun} · "), subtle_dark());
     add(format!("{} selected", state.picked_tasks().len()), text_dark());
+    // As the Strings table says it, in the marks' colour.
     if let Some(copies) = &state.clipboard {
         add(" · ".to_owned(), subtle_dark());
-        add(format!("{} copied", copies.0.len()), text_dark());
+        let (mode, color) = match &state.marked {
+            Some(mark) if mark.cut => ("Pending Cut", crate::app::ui_kit::clipboard_mark_text(mark.color())),
+            Some(mark) => ("Copied", crate::app::ui_kit::clipboard_mark_text(mark.color())),
+            None => ("Copied", text_dark()),
+        };
+        add(format!("{} {mode}", copies.0.len()), color);
     }
     footer.label(counts);
     footer.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1504,6 +1673,11 @@ fn draw_tasks(
 
     let structural = edit.editable && !edit.structure_locked;
     state.hint = state.hint_next.take();
+    // An edit since the copy or cut may have renumbered its tasks: the mark
+    // (and a cut with it) ends, and the copies stay to paste.
+    if state.marked.as_ref().is_some_and(|mark| mark.revision != edit.document_revision) {
+        state.marked = None;
+    }
     // A click outside the popped-out script editor keeps what was typed.
     // Taken here, before the table, whose rows a click could select: the
     // draft must be saved to the task it was typed for.
@@ -1537,9 +1711,14 @@ fn draw_tasks(
                 // Only the table scrolls: the footer stays at the page's end.
                 // The card's own bottom margin is below the footer already.
                 let height = (ui.available_height() - FOOTER_HEIGHT - ui.spacing().item_spacing.y).max(0.0);
-                let size = egui::vec2(ui.available_width(), height);
-                let columns = ColumnLayout::sized(kungfu, state.column_widths);
-                draw_task_table(ui, size, &root, &table, columns, state, edit);
+                // Into the card's right margin, so the table's scroll bar
+                // runs down the card's edge; the card itself keeps its size.
+                let body = ui.available_rect_before_wrap();
+                let rect = egui::Rect::from_min_size(body.min, egui::vec2(body.width() + foundation_body_margin_x(), height));
+                let mut wide = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let columns = ColumnLayout::sized(kungfu, state.shown_widths());
+                draw_task_table(&mut wide, rect.size(), &root, &table, columns, state, edit);
+                ui.advance_cursor_after_rect(rect.with_max_x(body.right()));
                 apply_task_action(tag, &tree, state, edit);
                 draw_tasks_footer(ui, &tree, state, edit);
             }
@@ -1570,7 +1749,7 @@ fn draw_tasks(
         });
     } else {
         let columns = ColumnLayout::compact(kungfu, room - bars);
-        let height = (ui.available_height() * 0.5).max(4.0 * (ROW_HEIGHT + ROW_GAP));
+        let height = (ui.available_height() * 0.5).max(4.0 * (task_row_height(edit.task_density) + row_gap(edit.task_rows_spaced)));
         draw_task_table(ui, egui::vec2(room, height), &root, &table, columns, state, edit);
         ui.separator();
         draw_fields_panel(ui, &table, state, edit);
@@ -1633,7 +1812,7 @@ fn draw_task_table(
                 ui.style_mut().interaction.selectable_labels = false;
                 // A little air between rows, so one task's cells don't run
                 // into the next's. The priority blocks bridge it.
-                ui.spacing_mut().item_spacing.y = ROW_GAP;
+                ui.spacing_mut().item_spacing.y = row_gap(edit.task_rows_spaced);
                 state.rows_bottom = f32::NEG_INFINITY;
                 let tasks = table.objective.field("tasks").and_then(|f| f.as_block());
                 for (index, &(task, depth)) in table.visible.rows.iter().enumerate() {
@@ -1655,7 +1834,20 @@ fn draw_task_table(
                     };
                     draw_task_row(ui, root, &element, row, state, edit);
                 }
-                draw_tie_seams(ui, o, state, edit);
+                let marks = std::mem::take(&mut state.mark_rects);
+                if let Some(mark) = &state.marked {
+                    let painter = ui.painter();
+                    for rect in marks {
+                        crate::app::ui_kit::paint_clipboard_mark(ui.ctx(), painter, rect.intersect(painter.clip_rect()).shrink(1.0), mark.color());
+                    }
+                }
+                draw_insert_spots(ui, o, table.tree, state, edit);
+                // The chain chips centre on their block, so a top-level one
+                // reaches past the table's left edge, into the gap beside it.
+                let clip = ui.clip_rect();
+                ui.set_clip_rect(clip.with_min_x(clip.min.x - PANE_GAP));
+                draw_tie_seams(ui, o, clip.min.x, state, edit);
+                ui.set_clip_rect(clip);
                 ui.painter().extend(state.drop_marker.drain(..));
                 if table.tree.is_empty() {
                     ui.label(RichText::new("No tasks. Add one with Add Task.").color(subtle_dark()));
@@ -1693,7 +1885,7 @@ fn draw_fields_panel(
     {
         // On the page, the card's header names it; here, a line.
         ui.label(RichText::new(format!("Task: {}", string_id(&element, "name"))).strong());
-        draw_selected_task(ui, &element, &format!("{}[{task}]", table.tasks_path), o, task, state, edit);
+        draw_selected_task(ui, &element, &format!("{}[{task}]", table.tasks_path), (o, task), state, edit, 0.0);
     } else {
         ui.label(RichText::new("Select a task to see all of its fields.").color(subtle_dark()));
     }
@@ -1726,24 +1918,74 @@ fn delete_picked(state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_
     }
 }
 
-fn copy_picked(tag: &TagFile, state: &mut ObjectivesViewState) {
+/// Copy the selected tasks, marked with marching ants; `cut` makes the next
+/// paste move them, deleting them from here then.
+fn copy_picked(tag: &TagFile, state: &mut ObjectivesViewState, edit: &FieldEditContext<'_>, cut: bool) {
     let tasks = state.picked_tasks();
     if tasks.is_empty() {
         return;
     }
     if let Ok(copies) = obj::copy_tasks(tag, state.objective, &tasks) {
         state.clipboard = Some(CopiedTasks(copies.into()));
+        state.marked = Some(ClipMark { objective: state.objective, tasks, cut, revision: edit.document_revision });
     }
 }
 
-/// Paste the copied tasks below the selected one, or at the end of the top
-/// level, and select them.
-fn paste(tree: &TaskTree, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>) {
+/// Paste the copied tasks below the selected one (`above`: above it), or at
+/// the end of the top level (the start, above), and select them. A pending
+/// cut deletes its tasks first, which numbers the rest afresh, and is then
+/// over; it is never pasted into itself.
+fn paste(tree: &TaskTree, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>, above: bool) {
     let Some(copies) = state.clipboard.clone() else { return };
     let count = copies.0.len();
-    let place = obj::PastePlace::After(state.selected);
+    let cut = state.marked.take_if(|mark| mark.cut);
+    // In this objective, what a cut takes away: each cut task and everything
+    // under it. Tasks after one that goes are numbered one less.
+    let here = cut.as_ref().is_some_and(|mark| mark.objective == state.objective);
+    let cut_tasks = cut.as_ref().map_or(&[][..], |mark| mark.tasks.as_slice());
+    let gone = |task: usize| here && cut_tasks.iter().any(|&c| tree.is_within(task, c));
+    let renumber = |task: usize| task - (0..task).filter(|&before| gone(before)).count();
+    let target = state.selected;
+    if target.is_some_and(gone) {
+        state.marked = cut;
+        return;
+    }
+    let len = tree.len() - (0..tree.len()).filter(|&task| gone(task)).count();
+    // Above a task is below the sibling before it, if one stays; else the
+    // copies go below it (or at the top level's end) and move up to the list's
+    // start, tops first.
+    let mut moves_to = None;
+    let place = match target {
+        Some(task) if above => {
+            let parent = tree.node(task).and_then(|n| n.parent);
+            let list = tree.children(parent);
+            let at = list.iter().position(|&t| t == task).unwrap_or(0);
+            match list[..at].iter().rev().find(|&&t| !gone(t)) {
+                Some(&before) => obj::PastePlace::After(Some(renumber(before))),
+                None => {
+                    moves_to = Some(parent.map(renumber));
+                    obj::PastePlace::After(Some(renumber(task)))
+                }
+            }
+        }
+        None if above => {
+            moves_to = Some(None);
+            obj::PastePlace::After(None)
+        }
+        _ => obj::PastePlace::After(target.map(renumber)),
+    };
+    if let Some(mark) = &cut {
+        queue(edit, mark.objective, ObjectiveEdit::DeleteTasks { tasks: mark.tasks.clone() });
+        state.clipboard = None;
+    }
+    let tops: Vec<usize> = copies.0.iter().enumerate().filter(|(_, copy)| copy.parent.is_none()).map(|(i, _)| len + i).collect();
     queue(edit, state.objective, ObjectiveEdit::PasteTasks { place, copies });
-    state.select_all_of(tree.len()..tree.len() + count);
+    if let Some(parent) = moves_to {
+        for (at, task) in tops.into_iter().enumerate() {
+            queue(edit, state.objective, ObjectiveEdit::DropBetween { task, parent, at });
+        }
+    }
+    state.select_all_of(len..len + count);
 }
 
 /// The task toolbar's buttons, laid out in `ui`'s row.
@@ -1758,6 +2000,7 @@ fn draw_toolbar_buttons(
     let o = state.objective;
     let selected = state.selected;
     let picked = state.picked_tasks().len();
+    draw_view_menu(ui, edit);
     {
         let (add_label, add_tip) = match picked {
             0 => ("Add Task".to_owned(), "A new task at the end of the top level, as Sapien's Add makes one".to_owned()),
@@ -1796,12 +2039,12 @@ fn draw_toolbar_buttons(
         if icon_text_button(ui, ButtonIcon::Garbage, "Delete", structural && picked > 0).on_hover_text(delete_tip).clicked() {
             delete_picked(state, edit);
         }
-        ui.separator();
+        crate::app::ui_kit::toolbar_divider(ui);
         if icon_text_button(ui, ButtonIcon::Copy, "Copy", picked > 0)
             .on_hover_text("Ctrl+C: copy the selected tasks, to paste into any objective of this scenario")
             .clicked()
         {
-            copy_picked(tag, state);
+            copy_picked(tag, state, edit, false);
         }
         let paste_tip = match &state.clipboard {
             Some(copies) => format!(
@@ -1814,8 +2057,43 @@ fn draw_toolbar_buttons(
             .on_hover_text(paste_tip)
             .clicked()
         {
-            paste(tree, state, edit);
+            paste(tree, state, edit, false);
         }
+    }
+}
+
+/// The task table's View menu: how roomy its rows are, kept as a
+/// preference.
+fn draw_view_menu(ui: &mut Ui, edit: &mut FieldEditContext<'_>) {
+    icon_text_dropdown_button(ui, ButtonIcon::View, "View", |ui| {
+        ui.label(RichText::new("Density").color(subtle_dark()).small());
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+            for density in TaskDensity::ALL {
+                if selectable_icon_text_button(ui, density_icon(density), density.label(), edit.task_density == density).clicked() {
+                    edit.task_density = density;
+                }
+            }
+        });
+        ui.separator();
+        ui.label(RichText::new("Rows").color(subtle_dark()).small());
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+            if selectable_icon_text_button(ui, ButtonIcon::RowsBanded, "Banded", !edit.task_rows_spaced).clicked() {
+                edit.task_rows_spaced = false;
+            }
+            if selectable_icon_text_button(ui, ButtonIcon::RowsSpaced, "Spaced", edit.task_rows_spaced).clicked() {
+                edit.task_rows_spaced = true;
+            }
+        });
+        ui.separator();
+        ui.baboon_checkbox(&mut edit.task_show_priority, "Show Priority Numbers");
+    });
+}
+
+fn density_icon(density: TaskDensity) -> ButtonIcon {
+    match density {
+        TaskDensity::Compact => ButtonIcon::DensityCompact,
+        TaskDensity::Standard => ButtonIcon::DensityDefault,
+        TaskDensity::Comfortable => ButtonIcon::DensityComfortable,
     }
 }
 
@@ -1912,14 +2190,16 @@ fn handle_keys(
     let any = !state.picked_tasks().is_empty();
     match shortcut {
         Some(Shortcut::Duplicate) if structural && any => add_or_duplicate(tree, state, edit),
-        Some(Shortcut::Copy) => copy_picked(tag, state),
-        Some(Shortcut::Cut) if structural => {
-            copy_picked(tag, state);
-            delete_picked(state, edit);
-        }
-        Some(Shortcut::Paste) if structural => paste(tree, state, edit),
+        Some(Shortcut::Copy) => copy_picked(tag, state, edit, false),
+        Some(Shortcut::Cut) if structural => copy_picked(tag, state, edit, true),
+        Some(Shortcut::Paste) if structural => paste(tree, state, edit, false),
         Some(Shortcut::Delete) if structural => delete_picked(state, edit),
         Some(Shortcut::Rename) if structural => rename_selected(tag, state),
+        // Escape ends a copy or cut first, then clears the selection.
+        Some(Shortcut::Deselect) if state.marked.is_some() => {
+            state.marked = None;
+            state.clipboard = None;
+        }
         Some(Shortcut::Deselect) => state.clear_selection(),
         _ => {}
     }
@@ -1942,30 +2222,87 @@ enum TaskAction {
     InsertBelow,
     AddChild,
     Paste,
+    PasteAbove,
     Cut,
     Copy,
     Duplicate,
     Delete,
     Rename,
+    LinkAbove,
+    OwnPriority,
     ExpandAll,
     CollapseAll,
+}
+
+/// Which way the menu's priority entries go.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TiePick {
+    /// Join each task's block to the one above it.
+    LinkAbove,
+    /// Split each task from both neighbours.
+    Own,
+}
+
+/// The gaps between sibling blocks to toggle for the menu's priority
+/// entries, by the task above each gap (what `ToggleTie` takes), in order and
+/// each once. Each gap toggles alone, so they can be queued together.
+fn tie_toggles(tree: &TaskTree, picked: &[usize], pick: TiePick) -> Vec<usize> {
+    let mut seams = Vec::new();
+    for &task in picked {
+        let parent = tree.node(task).and_then(|n| n.parent);
+        let list = tree.children(parent);
+        let above = list.iter().position(|&t| t == task).and_then(|at| at.checked_sub(1)).map(|at| list[at]);
+        let tied_above = above.and_then(|a| tree.tie_below(a)).is_some_and(|(_, tied)| tied);
+        match pick {
+            TiePick::LinkAbove => {
+                if let Some(a) = above.filter(|_| !tied_above) {
+                    seams.push(a);
+                }
+            }
+            TiePick::Own => {
+                if let Some(a) = above.filter(|_| tied_above) {
+                    seams.push(a);
+                }
+                if tree.tie_below(task).is_some_and(|(_, tied)| tied) {
+                    seams.push(task);
+                }
+            }
+        }
+    }
+    seams.sort_unstable();
+    seams.dedup();
+    seams
 }
 
 /// A task's right-click menu, laid out as the Strings Editor's row menu:
 /// inserting and pasting, then cut, copy, duplicate and delete, then the
 /// task's own. It acts on the selection, which the right-click joined.
-fn task_menu(ui: &mut Ui, state: &mut ObjectivesViewState, structural: bool, any_parents: bool) {
+fn task_menu(ui: &mut Ui, state: &mut ObjectivesViewState, structural: bool, any_parents: bool, ties: [bool; 2]) {
     let count = state.picked_tasks().len();
     let one = count == 1;
     let mut pick = |action: TaskAction, ui: &mut Ui| {
         state.task_action = Some(action);
         ui.close();
     };
-    if icon_text_button(ui, ButtonIcon::InsertRow, "Insert Task Above", structural && one).clicked() {
-        pick(TaskAction::InsertAbove, ui);
-    }
-    if icon_text_button(ui, ButtonIcon::InsertRowBelow, "Insert Task Below", structural && one).clicked() {
-        pick(TaskAction::InsertBelow, ui);
+    // With tasks copied or cut, the Insert entries put those in, as the
+    // Strings table's row menu does.
+    let held = state.clipboard.as_ref().map_or(0, |copies| copies.0.len());
+    if held > 0 {
+        let kind = if state.marked.as_ref().is_some_and(|mark| mark.cut) { "Cut" } else { "Copied" };
+        let tasks = if held == 1 { format!("{kind} Task") } else { format!("{held} {kind} Tasks") };
+        if icon_text_button(ui, ButtonIcon::InsertRow, format!("Insert {tasks} Above"), structural).clicked() {
+            pick(TaskAction::PasteAbove, ui);
+        }
+        if icon_text_button(ui, ButtonIcon::InsertRowBelow, format!("Insert {tasks} Below"), structural).clicked() {
+            pick(TaskAction::Paste, ui);
+        }
+    } else {
+        if icon_text_button(ui, ButtonIcon::InsertRow, "Insert Task Above", structural && one).clicked() {
+            pick(TaskAction::InsertAbove, ui);
+        }
+        if icon_text_button(ui, ButtonIcon::InsertRowBelow, "Insert Task Below", structural && one).clicked() {
+            pick(TaskAction::InsertBelow, ui);
+        }
     }
     if icon_text_button(ui, ButtonIcon::Add, "Add Child Task", structural && one).clicked() {
         pick(TaskAction::AddChild, ui);
@@ -1999,6 +2336,19 @@ fn task_menu(ui: &mut Ui, state: &mut ObjectivesViewState, structural: bool, any
         .clicked()
     {
         pick(TaskAction::Delete, ui);
+    }
+    // The same chain icons as the gaps between the priority blocks; only
+    // the entries that would change something. Both show for a task tied
+    // to the one below it but not the one above.
+    let [can_link, can_split] = ties;
+    if can_link || can_split {
+        ui.separator();
+    }
+    if can_link && icon_text_button(ui, ButtonIcon::Link, "Same Priority as Task Above", true).clicked() {
+        pick(TaskAction::LinkAbove, ui);
+    }
+    if can_split && icon_text_button(ui, ButtonIcon::Unlink, "Own Priority", true).clicked() {
+        pick(TaskAction::OwnPriority, ui);
     }
     ui.separator();
     if shortcut_menu_button(ui, "Rename", Some(ButtonIcon::Rename), egui::Modifiers::NONE, egui::Key::F2, structural && one).clicked() {
@@ -2043,12 +2393,16 @@ fn apply_task_action(tag: &TagFile, tree: &TaskTree, state: &mut ObjectivesViewS
                 state.select_only(tree.len());
             }
         }
-        TaskAction::Paste => paste(tree, state, edit),
-        TaskAction::Cut => {
-            copy_picked(tag, state);
-            delete_picked(state, edit);
+        TaskAction::LinkAbove | TaskAction::OwnPriority => {
+            let pick = if action == TaskAction::LinkAbove { TiePick::LinkAbove } else { TiePick::Own };
+            for task in tie_toggles(tree, &state.picked_tasks(), pick) {
+                queue(edit, o, ObjectiveEdit::ToggleTie { task });
+            }
         }
-        TaskAction::Copy => copy_picked(tag, state),
+        TaskAction::Paste => paste(tree, state, edit, false),
+        TaskAction::PasteAbove => paste(tree, state, edit, true),
+        TaskAction::Cut => copy_picked(tag, state, edit, true),
+        TaskAction::Copy => copy_picked(tag, state, edit, false),
         TaskAction::Duplicate => add_or_duplicate(tree, state, edit),
         TaskAction::Delete => delete_picked(state, edit),
         TaskAction::Rename => rename_selected(tag, state),
@@ -2061,8 +2415,7 @@ fn apply_task_action(tag: &TagFile, tree: &TaskTree, state: &mut ObjectivesViewS
 
 /// The columns, in order: header, width, and what the header's tooltip says.
 const COLUMNS: [(&str, f32, &str); COLUMN_COUNT] = [
-    ("Task", 240.0, "Priority and name. Click the selected task's name (or double-click it) to rename it."),
-    ("Flags", 52.0, "L+ latch on, L- latch off, G gate, 1 single use, X disabled"),
+    ("Task", 290.0, "Priority, name and flags (L+ latch on, L- latch off, G gate, 1 single use, X disabled). Click the selected task's name (or double-click it) to rename it."),
     ("Conditions", 300.0, "The activation script: blue when edited and not compiled yet, red when it failed to compile"),
     ("Excl", 34.0, "Exclusive: the filter takes only the actors it names"),
     ("Filter", 130.0, "Which actors the task takes"),
@@ -2075,31 +2428,38 @@ const COLUMNS: [(&str, f32, &str); COLUMN_COUNT] = [
     ("Kungfu", NUMBER_WIDTH, "Kungfu count"),
     ("#fps", 52.0, "Firing points in the task's areas"),
 ];
-const COLUMN_COUNT: usize = 13;
+const COLUMN_COUNT: usize = 12;
 /// Every number column's width, Min through Kungfu: one size, so their
 /// boxes match.
 const NUMBER_WIDTH: f32 = 48.0;
 const TASK_COLUMN: usize = 0;
-const FLAGS_COLUMN: usize = 1;
-const CONDITIONS_COLUMN: usize = 2;
-const EXCLUSIVE_COLUMN: usize = 3;
-const FILTER_COLUMN: usize = 4;
-const ATTITUDE_COLUMN: usize = 5;
-const MIN_COLUMN: usize = 6;
-const MAX_COLUMN: usize = 7;
-const BODIES_COLUMN: usize = 8;
-const LIFE_COLUMN: usize = 9;
-const STRENGTH_COLUMN: usize = 10;
-const KUNGFU_COLUMN: usize = 11;
-const FIRING_POINTS_COLUMN: usize = 12;
+const CONDITIONS_COLUMN: usize = 1;
+const EXCLUSIVE_COLUMN: usize = 2;
+const FILTER_COLUMN: usize = 3;
+const ATTITUDE_COLUMN: usize = 4;
+const MIN_COLUMN: usize = 5;
+const MAX_COLUMN: usize = 6;
+const BODIES_COLUMN: usize = 7;
+const LIFE_COLUMN: usize = 8;
+const STRENGTH_COLUMN: usize = 9;
+const KUNGFU_COLUMN: usize = 10;
+const FIRING_POINTS_COLUMN: usize = 11;
 /// The space between two columns.
 const COLUMN_GAP: f32 = 6.0;
 /// The columns the page's header resizes, and how narrow and wide each goes.
 const RESIZABLE_COLUMNS: [usize; 2] = [TASK_COLUMN, CONDITIONS_COLUMN];
 const RESIZABLE_LIMITS: [(f32, f32); 2] = [(140.0, 600.0), (120.0, 900.0)];
-/// How far either side of a gap between two blocks the pointer can be to
-/// click it.
-const TIE_HOTSPOT: f32 = 5.0;
+/// How far in the task's fields draw their boxes from the Task card's body
+/// (measured on the page), where the Conditions box above them starts too.
+const FIELDS_INSET: f32 = 11.0;
+/// The chain icon's box on a gap between two blocks, and the icon in it.
+const TIE_CHIP: f32 = 20.0;
+const TIE_GLYPH: f32 = 14.0;
+/// How far either side of the line between two rows the pointer can be to
+/// insert a task there, at most (the rows' inset, if less).
+const INSERT_HOTSPOT: f32 = 3.0;
+/// The insert line's circle, with its plus.
+const INSERT_RADIUS: f32 = 6.0;
 
 /// Whether the objective's tasks have a kungfu count (H3 has none).
 fn has_kungfu(objective: &blam_tags::TagStruct<'_>) -> bool {
@@ -2123,8 +2483,11 @@ struct ColumnLayout {
 /// The floating window's narrower columns, by column: the task's name,
 /// Filter and Attitude. Conditions runs between its least and its full
 /// width, taking what the window leaves.
-const COMPACT_WIDTHS: [(usize, f32); 3] = [(TASK_COLUMN, 190.0), (FILTER_COLUMN, 95.0), (ATTITUDE_COLUMN, 80.0)];
+const COMPACT_WIDTHS: [(usize, f32); 3] = [(TASK_COLUMN, 240.0), (FILTER_COLUMN, 95.0), (ATTITUDE_COLUMN, 80.0)];
 const COMPACT_CONDITIONS_MIN: f32 = 110.0;
+/// The least the page narrows an undragged Conditions column to, fitting
+/// the whole row in its room.
+const CONDITIONS_FIT_MIN: f32 = 200.0;
 
 impl ColumnLayout {
     /// Every column at its full width, as the page's tab shows them.
@@ -2142,6 +2505,19 @@ impl ColumnLayout {
             }
         }
         layout
+    }
+
+    /// Conditions' width when it hasn't been dragged: what lets the whole
+    /// row fit `room`, from `CONDITIONS_FIT_MIN` up to its usual width.
+    /// `None` once it has been dragged.
+    fn fitted_conditions(kungfu: bool, widths: [Option<f32>; 2], room: f32) -> Option<f32> {
+        if widths[1].is_some() {
+            return None;
+        }
+        let layout = Self::sized(kungfu, widths);
+        let usual = layout.widths[CONDITIONS_COLUMN];
+        let others = layout.row_width() - usual;
+        Some((room - others).clamp(CONDITIONS_FIT_MIN, usual))
     }
 
     /// The floating window's: narrower names and dropdowns, and Conditions
@@ -2165,9 +2541,15 @@ impl ColumnLayout {
     /// their columns line up whatever a cell holds. `None` for the kungfu
     /// column when the game has none.
     fn rects(&self, row: egui::Rect) -> [Option<egui::Rect>; COLUMN_COUNT] {
+        self.rects_inset(row, ROW_INSET)
+    }
+
+    /// As [`Self::rects`], `inset` from the row's top and bottom: a task
+    /// row's density's.
+    fn rects_inset(&self, row: egui::Rect, inset: f32) -> [Option<egui::Rect>; COLUMN_COUNT] {
         let mut left = row.left();
-        let top = row.top() + ROW_INSET;
-        let height = (row.height() - 2.0 * ROW_INSET).max(0.0);
+        let top = row.top() + inset;
+        let height = (row.height() - 2.0 * inset).max(0.0);
         std::array::from_fn(|column| {
             if column == KUNGFU_COLUMN && !self.kungfu {
                 return None;
@@ -2221,11 +2603,11 @@ fn draw_header_row(ui: &mut Ui, columns: &ColumnLayout, widths: Option<&mut [Opt
     for (column, cell) in cells.into_iter().enumerate() {
         let Some(cell) = cell else { continue };
         // Aligned as each column's contents are (left, but the centred
-        // flags, Excl box and numbers); the task column's header over the names,
+        // Excl box and numbers); the task column's header over the names,
         // past the priority blocks.
         let (name, _, tip) = COLUMNS[column];
         let mut cell = cell_ui(ui, cell);
-        if matches!(column, FLAGS_COLUMN | EXCLUSIVE_COLUMN | MIN_COLUMN..=FIRING_POINTS_COLUMN) {
+        if matches!(column, EXCLUSIVE_COLUMN | MIN_COLUMN..=FIRING_POINTS_COLUMN) {
             cell = centered(cell);
         }
         if column == TASK_COLUMN {
@@ -2247,58 +2629,62 @@ fn draw_header_row(ui: &mut Ui, columns: &ColumnLayout, widths: Option<&mut [Opt
             let (least, most) = RESIZABLE_LIMITS[slot];
             widths[slot] = Some((cell.width() + response.drag_delta().x).clamp(least, most));
         }
-        response.on_hover_text("Drag to resize the column; double-click for its usual width");
+        response.on_hover_text("Drag to resize the column; double-click to undo the drag");
     }
 }
 
 /// Each task row in a box of its own, as Sapien draws them, in Baboon's
-/// look: a faint rounded panel with a thin border, from just right of the
+/// look: a panel (a gate's ruled underneath), from just right of the
 /// task's own priority block (so a child's box sits indented under its
 /// parent's) to the row's end. Every other row is banded, and its flags
-/// colour it: a disabled task's red, and a task that latches on a faint green
-/// laid over its band (over the red, for a disabled one). Selected and hovered rows
-/// tint it over that colour, so the flags still show through.
+/// shift its band's hue at the band's brightness: a disabled task's toward
+/// red, and a task that latches on toward green (both, for a disabled one
+/// that latches). Selected and hovered rows tint it over that colour, so
+/// the flags still show through.
 fn paint_row_box(ui: &Ui, rect: egui::Rect, depth: usize, look: RowLook) {
     let left = rect.left() + depth as f32 * BAR_STEP + BAR_WIDTH + 1.0;
     let boxed = egui::Rect::from_min_max(egui::pos2(left, rect.top()), rect.max);
     let visuals = ui.visuals();
-    let base = if look.disabled {
-        crate::app::ui_kit::invalid_value_fill()
-    } else if look.banded {
-        // The card's own colour, as a striped table's other rows are.
+    // The card's own colour on every other row, as a striped table's are;
+    // spaced apart, on every row but a gate, which is darker.
+    let band = if look.spaced && look.gate {
+        crate::app::ui_kit::objective_gate_fill()
+    } else if look.on_card_colour() {
         foundation_group_bg()
     } else {
         visuals.faint_bg_color
     };
-    // Latching on: a faint green over the row's own band, so the bands
-    // still show.
-    let latch = look.latch_on.then(|| crate::app::ui_kit::port_good_edge().gamma_multiply(LATCH_TINT));
-    let tint = if look.selected {
+    let corners = if look.spaced { SPACED_CORNERS } else { 0.0 };
+    // Disabled moves the band's hue to red, never its brightness, so the
+    // stripes read the same through it; the other flags show as badges.
+    let base = if look.disabled {
+        crate::app::ui_kit::tint_keeping_brightness(band, crate::app::ui_kit::invalid_value_fill(), DISABLED_TINT)
+    } else {
+        band
+    };
+    let over = if look.selected {
         Some(visuals.selection.bg_fill.gamma_multiply(0.35))
     } else if look.hovered {
-        Some(visuals.widgets.hovered.weak_bg_fill.gamma_multiply(0.6))
+        // Lighter over a spaced gate, which would otherwise rise to the
+        // other rows' brightness and stop reading as a gate.
+        let strength = if look.spaced && look.gate { GATE_HOVER } else { 0.6 };
+        Some(visuals.widgets.hovered.weak_bg_fill.gamma_multiply(strength))
     } else {
         None
     };
-    let stroke = if look.selected {
-        egui::Stroke::new(1.0, visuals.selection.bg_fill.gamma_multiply(0.8))
-    } else {
-        visuals.widgets.noninteractive.bg_stroke
-    };
     let painter = ui.painter();
-    painter.rect_filled(boxed, 0.0, base);
-    if let Some(latch) = latch {
-        painter.rect_filled(boxed, 0.0, latch);
+    painter.rect_filled(boxed, corners, base);
+    if let Some(over) = over {
+        painter.rect_filled(boxed, corners, over);
     }
-    if let Some(tint) = tint {
-        painter.rect_filled(boxed, 0.0, tint);
+    // Rows meet edge to edge, told apart by their bands alone, as the
+    // Strings Editor's are; a gate is ruled underneath, in the edge its
+    // groups have, and a selected row is outlined all round.
+    if look.gate && !look.spaced {
+        painter.hline(boxed.x_range(), boxed.bottom() - 0.5, egui::Stroke::new(1.0, foundation_block_edge()));
     }
-    // Rows meet edge to edge, a line under each; a selected row is
-    // outlined all round.
     if look.selected {
-        painter.rect_stroke(boxed, 0.0, stroke, egui::StrokeKind::Inside);
-    } else {
-        painter.hline(boxed.x_range(), boxed.bottom() - 0.5, stroke);
+        painter.rect_stroke(boxed, corners, egui::Stroke::new(1.0, visuals.selection.bg_fill.gamma_multiply(0.8)), egui::StrokeKind::Inside);
     }
 }
 
@@ -2308,14 +2694,33 @@ fn paint_row_box(ui: &Ui, rect: egui::Rect, depth: usize, look: RowLook) {
 struct RowLook {
     selected: bool,
     hovered: bool,
-    latch_on: bool,
     disabled: bool,
     /// Every other row as drawn: the table's bands.
     banded: bool,
+    /// A gate: ruled underneath, so the tasks it holds back read as its
+    /// (darker instead, while spaced).
+    gate: bool,
+    /// The View menu's Spaced rows: each row apart, in the band's colour.
+    spaced: bool,
 }
 
-/// How strongly a latching-on task's row is tinted green.
-const LATCH_TINT: f32 = 0.16;
+impl RowLook {
+    /// Whether the row is in the card's own colour, the table's background:
+    /// every other row while banded, and none while spaced, where every row
+    /// takes the other band's colour (a gate its darker one) so the gaps
+    /// between them show.
+    fn on_card_colour(self) -> bool {
+        self.banded && !self.spaced
+    }
+}
+
+/// How strongly the hover highlight lies over a spaced gate's darker row.
+const GATE_HOVER: f32 = 0.25;
+/// A spaced row's rounding.
+const SPACED_CORNERS: f32 = 3.0;
+/// How far a disabled task's row is taken toward red, at its band's
+/// brightness.
+const DISABLED_TINT: f32 = 0.5;
 
 
 #[derive(Clone, Copy)]
@@ -2356,18 +2761,20 @@ fn draw_task_row(
     // of its controls selects the task, and a drag from there moves it. The
     // controls, added after, take their own clicks.
     let sense = if edit.editable { Sense::click_and_drag() } else { Sense::click() };
-    let (rect, row_response) = ui.allocate_exact_size(egui::vec2(columns.row_width(), ROW_HEIGHT), sense);
+    let density = edit.task_density;
+    let (rect, row_response) = ui.allocate_exact_size(egui::vec2(columns.row_width(), task_row_height(density)), sense);
     let look = RowLook {
         selected,
         hovered: row_response.hovered() && !row_response.dragged(),
-        latch_on: flag(task, "flags", "latch ON"),
         disabled,
         banded: row.banded,
+        gate: flag(task, "flags", "gate"),
+        spaced: edit.task_rows_spaced,
     };
     // Out to where the header's band ends, past the last column.
     let band = rect.with_max_x(rect.right().max(ui.clip_rect().right()));
     paint_row_box(ui, band, depth, look);
-    let cells = columns.rects(rect);
+    let cells = columns.rects_inset(rect, density.inset());
     let task_cell = cells[TASK_COLUMN].expect("the task column always shows");
     state.rows_bottom = state.rows_bottom.max(rect.bottom());
     #[cfg(test)]
@@ -2423,8 +2830,11 @@ fn draw_task_row(
             }
             state.anchor = Some(t);
             state.keyboard = true;
-        } else if row_response.clicked() || row_response.drag_started() {
+        } else if row_response.clicked() || (row_response.drag_started() && !state.is_picked(t)) {
+            // A drag from a selected row keeps the selection: it moves it all.
             state.select_only(t);
+            state.keyboard = true;
+        } else if row_response.drag_started() {
             state.keyboard = true;
         }
         // Click the selected task's name (or double-click it) to rename it.
@@ -2438,10 +2848,9 @@ fn draw_task_row(
         }
         if edit.editable {
             row_response.dnd_set_drag_payload(TaskDrag { objective, task: t });
+            // Only once a drag has begun: hovering a row keeps the arrow.
             if row_response.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            } else if row_response.hovered() && ui.ctx().pointer_hover_pos().is_some_and(|p| task_cell.contains(p)) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
         }
     }
@@ -2449,7 +2858,12 @@ fn draw_task_row(
         state.select_only(t);
     }
     let any_parents = row.visible.rows.iter().any(|&(task, _)| !tree.children(Some(task)).is_empty());
-    crate::app::ui_kit::context_menu(&row_response, |ui| task_menu(ui, state, structural, any_parents));
+    crate::app::ui_kit::context_menu(&row_response, |ui| {
+        let picked = state.picked_tasks();
+        let can = |pick| edit.editable && !tie_toggles(tree, &picked, pick).is_empty();
+        let ties = [can(TiePick::LinkAbove), can(TiePick::Own)];
+        task_menu(ui, state, structural, any_parents, ties);
+    });
     let priority = tree.node(t).map_or(0, |n| n.priority);
     let (level, levels) = tree.priority_level(t).unwrap_or((0, 1));
     // No tooltip on the row itself: it would cover the rows below while the
@@ -2478,13 +2892,24 @@ fn draw_task_row(
         }
         // The priority in a column as wide as three digits, right-aligned,
         // so 99 and 100 end in one place and the names after them line up.
-        let font = egui::TextStyle::Small.resolve(cell.style());
-        let digits = cell.fonts_mut(|fonts| fonts.layout_no_wrap("000".to_owned(), font.clone(), subtle_dark()).size().x);
-        let (number, number_hover) = cell.allocate_exact_size(egui::vec2(digits, CONTROL_HEIGHT), Sense::hover());
-        cell.painter().text(number.right_center(), egui::Align2::RIGHT_CENTER, priority.to_string(), font, subtle_dark());
-        number_hover.on_hover_text(priority_tip);
-        // Twice the usual gap before the name.
-        cell.add_space(cell.spacing().item_spacing.x);
+        // Hidden from the View menu, the column goes and the name says it.
+        let show_priority = edit.task_show_priority;
+        if show_priority {
+            let font = egui::TextStyle::Small.resolve(cell.style());
+            let digits = cell.fonts_mut(|fonts| fonts.layout_no_wrap("000".to_owned(), font.clone(), subtle_dark()).size().x);
+            let (number, number_hover) = cell.allocate_exact_size(egui::vec2(digits, CONTROL_HEIGHT), Sense::hover());
+            cell.painter().text(number.right_center(), egui::Align2::RIGHT_CENTER, priority.to_string(), font, subtle_dark());
+            number_hover.on_hover_text(&priority_tip);
+            // Twice the usual gap before the name.
+            cell.add_space(cell.spacing().item_spacing.x);
+        }
+        // The flags at the cell's right end, the name cut short before them:
+        // however many there are, they run back toward the name, never on
+        // into Conditions.
+        let badges = draw_flag_badges(&mut cell, task_cell, task, edit.widget_id(("objective_flag_badges", objective, t)));
+        let name_end = if badges > 0.0 { task_cell.right() - badges - FLAG_BADGE_GAP * 2.0 } else { task_cell.right() };
+        let name_room = egui::vec2((name_end - cell.cursor().left()).max(0.0), task_cell.height());
+        let mut cell = cell.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(cell.cursor().left(), task_cell.top()), name_room)).layout(egui::Layout::left_to_right(egui::Align::Center)));
         if renaming {
             rename_box(&mut cell, task, &task_path, state, edit);
         } else {
@@ -2492,17 +2917,10 @@ fn draw_task_row(
             let color = if disabled || failed { error_text() } else { text_dark() };
             let text = RichText::new(string_id(task, "name")).color(color);
             let text = if selected { text.strong() } else { text };
-            cell.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::hover()));
-        }
-    }
-
-    // Flags.
-    if let Some(r) = cells[FLAGS_COLUMN] {
-        let (marks, tips) = flag_markers(task);
-        let mut cell = centered(cell_ui(ui, r));
-        let flags = cell.add(egui::Label::new(RichText::new(marks).color(subtle_dark())).selectable(false).sense(Sense::hover()));
-        if !tips.is_empty() {
-            flags.on_hover_text(tips);
+            let name = cell.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::hover()));
+            if !show_priority {
+                name.on_hover_text(priority_tip);
+            }
         }
     }
 
@@ -2596,11 +3014,83 @@ fn draw_task_row(
             .on_hover_text("Firing points in the task's areas");
     }
 
-    paint_priority_blocks(ui, rect, row, edit, &mut state.seams);
+    paint_priority_blocks(ui, rect, row, edit, &mut state.seams, &mut state.spans);
+    if state.marked.as_ref().is_some_and(|mark| mark.objective == objective && mark.tasks.contains(&t)) {
+        state.mark_rects.push(rect);
+    }
     if structural {
         handle_drop(ui, rect, tree, objective, t, depth, state, edit);
+        if edit.editable {
+            find_insert_spots(rect, ui.spacing().item_spacing.y, row, state);
+        }
     }
 }
+
+/// A line between two rows that inserts a new task there: into `parent`'s
+/// list at `at`, drawn from the depth it would land at.
+#[derive(Clone, Copy, Debug)]
+struct InsertSpot {
+    y: f32,
+    left: f32,
+    right: f32,
+    parent: Option<usize>,
+    at: usize,
+}
+
+/// The insert lines around a row: below it, and above it when it is the
+/// first. Below a parent whose children show, the line is the top of its
+/// child list, as a drop there is.
+fn find_insert_spots(rect: egui::Rect, gap: f32, row: RowContext<'_>, state: &mut ObjectivesViewState) {
+    let RowContext { tree, index, task, depth, .. } = row;
+    let parent = tree.node(task).and_then(|n| n.parent);
+    let place = tree.children(parent).iter().position(|&t| t == task).unwrap_or(0);
+    let left = |at_depth: usize| rect.left() + (at_depth + 1) as f32 * BAR_STEP;
+    let spot = |y, at_depth, parent, at| InsertSpot { y, left: left(at_depth), right: rect.right(), parent, at };
+    if index == 0 {
+        state.insert_spots.push(spot(rect.top() - gap / 2.0, depth, parent, place));
+    }
+    let open_children = !tree.children(Some(task)).is_empty() && !state.collapsed.contains(&task);
+    state.insert_spots.push(if open_children {
+        spot(rect.bottom() + gap / 2.0, depth + 1, Some(task), 0)
+    } else {
+        spot(rect.bottom() + gap / 2.0, depth, parent, place + 1)
+    });
+}
+
+/// The insert lines between rows: hovered, a green line with a plus where
+/// the task would land, in the drop line's place; clicked, a new task
+/// there, selected.
+fn draw_insert_spots(ui: &Ui, objective: usize, tree: &TaskTree, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>) {
+    // Not while a task is being dragged: the drop line has the gap then.
+    if egui::DragAndDrop::has_any_payload(ui.ctx()) {
+        state.insert_spots.clear();
+        return;
+    }
+    // Within the rows' insets, clear of their controls.
+    let half = edit.task_density.inset().clamp(2.0, INSERT_HOTSPOT);
+    for (n, InsertSpot { y, left, right, parent, at }) in std::mem::take(&mut state.insert_spots).into_iter().enumerate() {
+        let hotspot = egui::Rect::from_min_max(egui::pos2(left - INSERT_RADIUS, y - half), egui::pos2(right, y + half));
+        let id = edit.widget_id(("objective_insert", objective, n));
+        let response = ui.interact(hotspot, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.hovered() {
+            state.hint_next = Some("Click to insert a new task here");
+            let color = crate::app::ui_kit::good_news();
+            let painter = ui.painter();
+            painter.hline(left..=right, y, egui::Stroke::new(2.0, color));
+            let center = egui::pos2(left, y);
+            painter.circle_filled(center, INSERT_RADIUS, color);
+            let plus = egui::Stroke::new(1.5, ui.visuals().panel_fill);
+            let arm = INSERT_RADIUS - 2.5;
+            painter.hline(center.x - arm..=center.x + arm, center.y, plus);
+            painter.vline(center.x, center.y - arm..=center.y + arm, plus);
+        }
+        if response.clicked() {
+            queue(edit, objective, ObjectiveEdit::AddTask { parent, at });
+            state.select_only(tree.len());
+        }
+    }
+}
+
 
 /// Sapien's priority blocks beside one row: a column per depth, each showing
 /// the priority level of the row's ancestor at that depth (the row itself in
@@ -2616,6 +3106,7 @@ fn paint_priority_blocks(
     row: RowContext<'_>,
     edit: &FieldEditContext<'_>,
     seams: &mut Vec<TieSeam>,
+    spans: &mut HashMap<usize, egui::Rect>,
 ) {
     let RowContext { tree, visible, index, task, depth, .. } = row;
     // The row's ancestors, top first, then the row itself.
@@ -2644,14 +3135,19 @@ fn paint_priority_blocks(
         let color = bar_color(column, level);
         let block = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + BAR_WIDTH, bottom));
         ui.painter().rect_filled(block, 0.0, color);
+        // The task's own piece: its row down through its children's.
+        let own_top = if owner == task { rect.top() } else { top };
+        let own_bottom = if last_row { rect.bottom() } else { bottom };
+        let piece = egui::Rect::from_x_y_ranges(block.x_range(), own_top.max(top)..=own_bottom.min(bottom));
+        spans.entry(owner).and_modify(|span| *span = span.union(piece)).or_insert(piece);
 
         // The gap below this task's subtree, where its next sibling's block
         // starts.
         if !last_row || !edit.editable {
             continue;
         }
-        let Some((_, tied)) = tree.tie_below(owner) else { continue };
-        seams.push(TieSeam { owner, tied, left, seam: rect.bottom() + gap / 2.0, gap, color });
+        let Some((below, tied)) = tree.tie_below(owner) else { continue };
+        seams.push(TieSeam { owner, below, tied, left, seam: rect.bottom() + gap / 2.0 });
     }
 }
 
@@ -2660,50 +3156,63 @@ fn paint_priority_blocks(
 #[derive(Clone, Copy, Debug)]
 struct TieSeam {
     owner: usize,
+    /// The sibling below the gap.
+    below: usize,
     tied: bool,
     left: f32,
     seam: f32,
-    gap: f32,
-    color: egui::Color32,
 }
 
-/// The gaps between priority blocks, over the rows on either side of them.
-fn draw_tie_seams(ui: &Ui, objective: usize, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>) {
+/// The gaps between priority blocks, over the rows on either side of them:
+/// a chain icon shows on a gap only while the pointer is on it, as what a
+/// click would make the two tasks (joined, or broken apart), matching the
+/// menu's entries.
+fn draw_tie_seams(ui: &Ui, objective: usize, table_left: f32, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>) {
     // Not while a task is being dragged: the gap is then a drop target.
     if egui::DragAndDrop::has_any_payload(ui.ctx()) {
         state.seams.clear();
+        state.spans.clear();
         return;
     }
-    for TieSeam { owner, tied, left, seam, gap, color } in std::mem::take(&mut state.seams) {
-        let hotspot = egui::Rect::from_min_max(
-            egui::pos2(left - 2.0, seam - TIE_HOTSPOT),
-            egui::pos2(left + BAR_WIDTH + 2.0, seam + TIE_HOTSPOT),
-        );
+    let spans = std::mem::take(&mut state.spans);
+    for TieSeam { owner, below, tied, left, seam } in std::mem::take(&mut state.seams) {
+        // Centred on its block. Scrolled sideways past the table's edge, the
+        // block is out of sight, and so is its chip.
+        let center = egui::pos2(left + BAR_WIDTH / 2.0, seam);
+        if center.x < table_left {
+            continue;
+        }
+        let chip = egui::Rect::from_center_size(center, egui::vec2(TIE_CHIP, TIE_CHIP));
         let id = edit.widget_id(("objective_tie", objective, owner));
         // Explained in the footer, not in a tooltip, which would sit over
-        // the very gap it is about.
-        let response = ui.interact(hotspot, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.hovered() {
-            state.hint_next = Some(if tied {
-                "Click the gap to give these two tasks separate priorities (split their block)"
-            } else {
-                "Click the gap to give these two tasks the same priority (join their blocks)"
-            });
-            // What a click would do: a gap cut through a shared block, or
-            // the two blocks bridged into one. Rows touch, so the preview
-            // has a height of its own.
-            let half = (gap / 2.0).max(3.0);
-            let preview = egui::Rect::from_min_max(egui::pos2(left, seam - half), egui::pos2(left + BAR_WIDTH, seam + half));
-            if tied {
-                ui.painter().rect_filled(preview.shrink2(egui::vec2(0.0, 1.0)), 0.0, ui.visuals().panel_fill);
-            } else {
-                ui.painter().rect_filled(preview, 0.0, color);
-                ui.painter().rect_stroke(preview, 0.0, egui::Stroke::new(1.0, text_dark()), egui::StrokeKind::Outside);
-            }
-        }
+        // the rows it is about.
+        let response = ui.interact(chip, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         if response.clicked() {
             queue(edit, objective, ObjectiveEdit::ToggleTie { task: owner });
         }
+        if !response.hovered() {
+            continue;
+        }
+        state.hint_next = Some(if tied {
+            "Click to give these two tasks separate priorities (Own Priority)"
+        } else {
+            "Click to give these two tasks the same priority (Same Priority as Task Above)"
+        });
+        let visuals = ui.visuals();
+        let painter = ui.painter();
+        // Styled as any button is when hovered, and the two tasks' stripes
+        // it joins or splits outlined.
+        let look = &visuals.widgets.hovered;
+        for span in [owner, below].iter().filter_map(|task| spans.get(task)) {
+            painter.rect_stroke(*span, 0.0, egui::Stroke::new(1.0, crate::app::ui_kit::priority_stripe_outline()), egui::StrokeKind::Inside);
+        }
+        // The hover colour can be see-through: lay it on the panel's own
+        // colour so the bars under the chip never show through.
+        painter.rect_filled(chip, look.corner_radius, visuals.panel_fill);
+        painter.rect(chip, look.corner_radius, look.weak_bg_fill, look.bg_stroke, egui::StrokeKind::Inside);
+        let icon = if tied { ButtonIcon::Unlink } else { ButtonIcon::Link };
+        let glyph = egui::Rect::from_center_size(center, egui::vec2(TIE_GLYPH, TIE_GLYPH));
+        crate::app::ui_kit::paint_button_icon_at(ui, icon, glyph, text_dark());
     }
 }
 
@@ -2762,8 +3271,10 @@ fn handle_drop(
     if drag.objective != objective || !reach.contains(pointer) {
         return;
     }
-    // Not into itself or anything under it.
-    if tree.is_within(target, drag.task) {
+    // Every selected task when the dragged one is among them; not into
+    // any of them or anything under them.
+    let moving = moving_tasks(tree, &state.picked_tasks(), drag.task);
+    if moving.iter().any(|&t| tree.is_within(target, t)) {
         return;
     }
     let fraction = (pointer.y - rect.top()) / rect.height().max(1.0);
@@ -2794,21 +3305,18 @@ fn handle_drop(
     if !ui.input(|i| i.pointer.any_released()) {
         return;
     }
-    let Some(drag) = egui::DragAndDrop::take_payload::<TaskDrag>(ui.ctx()) else { return };
-    let parent = tree.node(target).and_then(|n| n.parent);
-    let index = tree.children(parent).iter().position(|&t| t == target).unwrap_or(0);
-    let op = match spot {
-        DropSpot::Before => ObjectiveEdit::DropBetween { task: drag.task, parent, at: index },
-        // Below a parent whose children show, the gap is above its first child.
-        DropSpot::After if open_children => ObjectiveEdit::DropBetween { task: drag.task, parent: Some(target), at: 0 },
-        DropSpot::After => ObjectiveEdit::DropBetween { task: drag.task, parent, at: index + 1 },
-        DropSpot::Onto => {
-            state.collapsed.remove(&target);
-            ObjectiveEdit::DropInto { task: drag.task, parent: target }
-        }
-    };
-    queue(edit, objective, op);
-    state.select_only(drag.task);
+    if egui::DragAndDrop::take_payload::<TaskDrag>(ui.ctx()).is_none() {
+        return;
+    }
+    let Some(edits) = plan_drop(tree, &moving, target, spot, open_children) else { return };
+    if spot == DropSpot::Onto {
+        state.collapsed.remove(&target);
+    }
+    for op in edits {
+        queue(edit, objective, op);
+    }
+    // Moving numbers no task afresh: what moved stays selected.
+    state.select_all_of(moving);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2889,7 +3397,7 @@ fn short_cell(
 /// clicked, the character of `text` the click was on, where the editor's
 /// cursor starts: past the end of what is shown, or on the ellipsis, is the
 /// end of the script.
-fn conditions_box(ui: &mut Ui, text: &str, editable: bool) -> (egui::Response, Option<usize>) {
+fn conditions_box(ui: &mut Ui, text: &str, editable: bool, open: bool) -> (egui::Response, Option<usize>) {
     let height = ui.spacing().interact_size.y;
     let sense = if editable { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), sense);
@@ -2914,15 +3422,10 @@ fn conditions_box(ui: &mut Ui, text: &str, editable: bool) -> (egui::Response, O
         }
         galley = ui.fonts_mut(|f| f.layout_job(job));
     }
-    let visuals = ui.style().interact(&response);
+    // Drawn as any of Baboon's text boxes is, focused while its editor is out.
+    let look = crate::app::ui_kit::input_appearance(ui, crate::app::ui_kit::InputState::Normal, !editable, open);
     let painter = ui.painter_at(rect);
-    painter.rect(
-        rect,
-        visuals.corner_radius,
-        ui.visuals().extreme_bg_color,
-        if response.hovered() && editable { visuals.bg_stroke } else { ui.visuals().widgets.inactive.bg_stroke },
-        egui::StrokeKind::Inside,
-    );
+    painter.rect(rect, look.corners, look.fill, look.stroke, egui::StrokeKind::Inside);
     painter.galley(inner.left_top(), galley.clone(), ui.visuals().text_color());
     let clicked_at = response.clicked().then(|| response.interact_pointer_pos()).flatten().map(|pos| {
         // The characters of the first line that are showing, the ellipsis
@@ -2945,15 +3448,16 @@ fn keep_script_draft(tag: &TagFile, state: &ObjectivesViewState, edit: &mut Fiel
 }
 
 /// The selected task: its activation script, edited as Sapien's objective
-/// window edits it, and every field of the task.
+/// window edits it, and every field of the task. `reach` is how far right
+/// of the body its scroll bar may sit: a card's right margin on the page.
 fn draw_selected_task(
     ui: &mut Ui,
     task: &blam_tags::TagStruct<'_>,
     task_path: &str,
-    objective: usize,
-    t: usize,
+    (objective, t): (usize, usize),
     state: &mut ObjectivesViewState,
     edit: &mut FieldEditContext<'_>,
+    reach: f32,
 ) {
     let stored = script_state(task);
     let stored_source = stored.as_ref().map_or(String::new(), |(source, _)| source.clone());
@@ -2965,67 +3469,78 @@ fn draw_selected_task(
     }
     let Some((_, _, draft)) = state.script_draft.as_ref() else { return };
     let mut draft = draft.clone();
-    ui.horizontal(|ui| {
-        ui.label("Conditions");
-        match stored.as_ref().map(|(_, state)| *state) {
-            Some(ScriptState::Compiled) => ui.label(RichText::new("compiled").color(subtle_dark())),
-            Some(ScriptState::Edited) => ui
-                .label(RichText::new("edited, not compiled").color(foundation_blue()))
-                .on_hover_text("Sapien compiles it when you save the scenario as a new file, and Tool when it builds the map."),
-            Some(ScriptState::Error) => ui.label(RichText::new("failed to compile").color(error_text())),
-            None => ui.label(RichText::new("none").color(subtle_dark())),
-        };
-    });
-    // The script's box; a click pops out a larger editor below it, as a
-    // script source does in Tag Fields. Enter or a click outside keeps the
-    // text (saved uncompiled, as Sapien saves an edit), Escape cancels.
-    let box_id = edit.widget_id(("objective_conditions", objective, t));
-    let was_open = state.script_popout.is_some_and(|(o, task, ..)| (o, task) == (objective, t));
-    let (response, clicked_at) = conditions_box(ui, &draft, edit.editable);
-    #[cfg(test)]
-    {
-        state.conditions_box = Some(response.rect);
-    }
-    let opening = !was_open && clicked_at.is_some();
-    if was_open || opening {
-        let popout = box_id.with("popout");
-        let start_at = if opening { clicked_at } else { None };
-        let (end, _, area) = draw_script_popout(ui, popout, popout.with("text"), response.rect, &mut draft, start_at);
-        match end {
-            ScriptPopoutEnd::Open => state.script_popout = Some((objective, t, response.rect, area)),
-            ScriptPopoutEnd::Keep => {
-                if draft != stored_source {
-                    queue(edit, objective, ObjectiveEdit::SetActivationScript { task: t, source: draft.clone() });
+    // The script and the task's fields scroll together, as one card's body.
+    // The scroll area reaches into the card's right margin, so its bar runs
+    // down the card's edge rather than a margin in from it; the boxes keep
+    // the margin, and stay clear of the bar.
+    let clear = crate::app::ui_kit::dock::sidebar_scroll_gutter(ui).max(reach);
+    let body = ui.available_rect_before_wrap();
+    let mut wide = ui.new_child(egui::UiBuilder::new().max_rect(body.with_max_x(body.right() + reach)));
+    let scrolled = ScrollArea::vertical().id_salt(("objective_task_fields", objective, t)).auto_shrink([false, false]).show(&mut wide, |ui| {
+        ui.set_max_width(ui.available_width() - clear);
+        // In line with the fields below, which inset themselves.
+        let inset = egui::Margin { left: FIELDS_INSET as i8, ..Default::default() };
+        egui::Frame::NONE.inner_margin(inset).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Conditions");
+                match stored.as_ref().map(|(_, state)| *state) {
+                    Some(ScriptState::Compiled) => ui.label(RichText::new("compiled").color(subtle_dark())),
+                    Some(ScriptState::Edited) => ui
+                        .label(RichText::new("edited, not compiled").color(foundation_blue()))
+                        .on_hover_text("Sapien compiles it when you save the scenario as a new file, and Tool when it builds the map."),
+                    Some(ScriptState::Error) => ui.label(RichText::new("failed to compile").color(error_text())),
+                    None => ui.label(RichText::new("none").color(subtle_dark())),
+                };
+            });
+            // The script's box; a click pops out a larger editor below it, as a
+            // script source does in Tag Fields. Enter or a click outside keeps the
+            // text (saved uncompiled, as Sapien saves an edit), Escape cancels.
+            let box_id = edit.widget_id(("objective_conditions", objective, t));
+            let was_open = state.script_popout.is_some_and(|(o, task, ..)| (o, task) == (objective, t));
+            let (response, clicked_at) = conditions_box(ui, &draft, edit.editable, was_open);
+            #[cfg(test)]
+            {
+                state.conditions_box = Some(response.rect);
+            }
+            let opening = !was_open && clicked_at.is_some();
+            if was_open || opening {
+                let popout = box_id.with("popout");
+                let start_at = if opening { clicked_at } else { None };
+                let (end, _, area) = draw_script_popout(ui, popout, popout.with("text"), response.rect, &mut draft, start_at);
+                match end {
+                    ScriptPopoutEnd::Open => state.script_popout = Some((objective, t, response.rect, area)),
+                    ScriptPopoutEnd::Keep => {
+                        if draft != stored_source {
+                            queue(edit, objective, ObjectiveEdit::SetActivationScript { task: t, source: draft.clone() });
+                        }
+                        state.script_popout = None;
+                    }
+                    ScriptPopoutEnd::Cancel => {
+                        draft.clone_from(&stored_source);
+                        state.script_popout = None;
+                    }
                 }
-                state.script_popout = None;
             }
-            ScriptPopoutEnd::Cancel => {
-                draft.clone_from(&stored_source);
-                state.script_popout = None;
-            }
+            state.script_draft = Some((objective, t, draft));
+        });
+        ui.add_space(6.0);
+        // A task's blocks (areas, direction and its points) start
+        // unfolded here: they are what this panel is for. A nested-block
+        // preference the user chose (all collapsed, all expanded) still
+        // wins over this.
+        let nested_default = edit.rows.nested_default;
+        if nested_default == crate::app::prefs::state::NestedDefault::Schema {
+            edit.rows.nested_default = crate::app::prefs::state::NestedDefault::Expanded;
         }
-    }
-    state.script_draft = Some((objective, t, draft));
-    ui.add_space(6.0);
-    ScrollArea::vertical().id_salt(("objective_task_fields", objective, t)).auto_shrink([false, false]).show(
-        ui,
-        |ui| {
-            // A task's blocks (areas, direction and its points) start
-            // unfolded here: they are what this panel is for. A nested-block
-            // preference the user chose (all collapsed, all expanded) still
-            // wins over this.
-            let nested_default = edit.rows.nested_default;
-            if nested_default == crate::app::prefs::state::NestedDefault::Schema {
-                edit.rows.nested_default = crate::app::prefs::state::NestedDefault::Expanded;
-            }
-            // Reach hides a task area's zone and area (`*!`); Sapien sets them
-            // from its objectives frame, which this panel stands in for.
-            let reveal_task_areas = std::mem::replace(&mut edit.rows.reveal_task_areas, true);
-            draw_struct_fields_inline(ui, *task, FieldScope { depth: 1, path_prefix: task_path }, edit);
-            edit.rows.reveal_task_areas = reveal_task_areas;
-            edit.rows.nested_default = nested_default;
-        },
-    );
+        // Reach hides a task area's zone and area (`*!`); Sapien sets them
+        // from its objectives frame, which this panel stands in for.
+        let reveal_task_areas = std::mem::replace(&mut edit.rows.reveal_task_areas, true);
+        draw_struct_fields_inline(ui, *task, FieldScope { depth: 1, path_prefix: task_path }, edit);
+        edit.rows.reveal_task_areas = reveal_task_areas;
+        edit.rows.nested_default = nested_default;
+    });
+    // The body's room, short of the margin the scroll area reached into.
+    ui.advance_cursor_after_rect(scrolled.inner_rect.with_max_x(body.right()));
 }
 
 #[cfg(test)]
@@ -3096,7 +3611,7 @@ mod tests {
         frames: Vec<Vec<egui::Event>>,
         modifiers: egui::Modifiers,
     ) -> (Vec<ObjectiveOp>, Vec<(String, String)>) {
-        run_painted(ctx, tag, state, frames, modifiers).0
+        run_painted(ctx, tag, state, frames, modifiers, (TaskDensity::Standard, false, true)).0
     }
 
     /// The objective edits and the plain field edits a run queued.
@@ -3109,6 +3624,7 @@ mod tests {
         state: &mut ObjectivesViewState,
         frames: Vec<Vec<egui::Event>>,
         modifiers: egui::Modifiers,
+        (density, spaced, numbers): (TaskDensity, bool, bool),
     ) -> (Queued, Vec<egui::epaint::ClippedShape>) {
         let mut ops = Vec::new();
         let mut pending = Vec::new();
@@ -3117,6 +3633,9 @@ mod tests {
             edit.group_tag = SCENARIO_GROUP;
             edit.game = Some(GameId::HaloReach);
             edit.structure_locked = false;
+            edit.task_density = density;
+            edit.task_rows_spaced = spaced;
+            edit.task_show_priority = numbers;
             for (frame, events) in frames.into_iter().enumerate() {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 1100.0))),
@@ -3200,6 +3719,23 @@ mod tests {
         let mut tag = m10()?;
         obj::set_activation_script(&mut tag, 2, 0, "(and\n  (= 1 1)\n  (= 2 2))").unwrap();
         Some(tag)
+    }
+
+    /// An undragged Conditions column narrows to fit the row in the page's
+    /// room, never below its least; dragged, it keeps its width.
+    #[test]
+    fn conditions_fits_the_room_until_dragged() {
+        let full = ColumnLayout::full(true);
+        let usual = full.widths[CONDITIONS_COLUMN];
+        let others = full.row_width() - usual;
+        assert_eq!(ColumnLayout::fitted_conditions(true, [None, None], others + usual + 50.0), Some(usual));
+        assert_eq!(ColumnLayout::fitted_conditions(true, [None, None], others + 250.0), Some(250.0));
+        assert_eq!(ColumnLayout::fitted_conditions(true, [None, None], others + 10.0), Some(CONDITIONS_FIT_MIN));
+        assert_eq!(ColumnLayout::fitted_conditions(true, [None, Some(500.0)], others), None);
+        let state = ObjectivesViewState { fitted_conditions: Some(250.0), ..Default::default() };
+        assert_eq!(state.shown_widths(), [None, Some(250.0)]);
+        let state = ObjectivesViewState { column_widths: [None, Some(500.0)], fitted_conditions: Some(250.0), ..Default::default() };
+        assert_eq!(state.shown_widths(), [None, Some(500.0)], "a dragged width wins");
     }
 
     /// The Conditions box is one row high however long the script.
@@ -3650,7 +4186,7 @@ mod tests {
             // Held there, not let go.
             frames.truncate(frames.len() - 2);
             frames.push(Vec::new());
-            let (_, painted) = run_painted(&egui::Context::default(), &tag, &mut state, frames, egui::Modifiers::NONE);
+            let (_, painted) = run_painted(&egui::Context::default(), &tag, &mut state, frames, egui::Modifiers::NONE, (TaskDensity::Standard, false, true));
             let is_line = |shape: &egui::Shape| match shape {
                 egui::Shape::LineSegment { points, stroke } => (points[0].y - upper.bottom()).abs() < 1.0 && stroke.width == 2.0,
                 _ => false,
@@ -3672,6 +4208,111 @@ mod tests {
             });
             assert!(covering.is_none(), "{what}: painted over by {covering:?}");
         }
+    }
+
+    /// Each density gives every task row its height, the controls the same
+    /// size in each, centred in the row.
+    #[test]
+    fn task_rows_take_the_density_picked() {
+        let Some(tag) = m10() else { return };
+        let mut heights = Vec::new();
+        for density in TaskDensity::ALL {
+            let mut state = page_on_airsupport_cov();
+            let _ = run_painted(&egui::Context::default(), &tag, &mut state, vec![Vec::new(); 2], egui::Modifiers::NONE, (density, false, true));
+            let rows: Vec<egui::Rect> = state.rows.iter().map(|row| row.1).collect();
+            assert!(!rows.is_empty());
+            assert!(rows.iter().all(|row| row.height() == task_row_height(density)), "{density:?}: {rows:?}");
+            // Rows stack edge to edge.
+            assert!(rows.windows(2).all(|pair| pair[0].bottom() == pair[1].top()), "{density:?}");
+            let cells = ColumnLayout::full(true).rects_inset(rows[0], density.inset());
+            let cell = cells[CONDITIONS_COLUMN].unwrap();
+            assert_eq!(cell.height(), CONTROL_HEIGHT, "{density:?}");
+            assert_eq!(cell.center().y, rows[0].center().y, "{density:?}");
+            heights.push(rows[0].height());
+        }
+        assert!(heights[0] < heights[1] && heights[1] < heights[2], "Compact, Default, Comfortable: {heights:?}");
+        assert_eq!(heights[1], ROW_HEIGHT, "Default is the table as it was");
+    }
+
+    /// Spaced rows stand apart, a gap between each, none in the table's own
+    /// colour, so the gaps show; banded rows alternate and touch.
+    #[test]
+    fn spaced_rows_stand_apart_with_gates_darker() {
+        let Some(tag) = m10() else { return };
+        let mut state = page_on_airsupport_cov();
+        let _ = run_painted(&egui::Context::default(), &tag, &mut state, vec![Vec::new(); 2], egui::Modifiers::NONE, (TaskDensity::Standard, true, true));
+        let rows: Vec<egui::Rect> = state.rows.iter().map(|row| row.1).collect();
+        assert!(rows.len() > 2);
+        assert!(rows.windows(2).all(|pair| pair[1].top() - pair[0].bottom() == SPACED_ROW_GAP), "{rows:?}");
+        let look = |banded, spaced| RowLook { banded, spaced, ..Default::default() };
+        assert!(!look(false, true).on_card_colour() && !look(true, true).on_card_colour(), "spaced: none on the background's colour");
+        assert!(look(true, false).on_card_colour() && !look(false, false).on_card_colour(), "banded alternate");
+    }
+
+    /// The View menu's Show Priority Numbers: off, the numbers go from the
+    /// rows and the names move up into their column.
+    #[test]
+    fn priority_numbers_hide_from_the_view_menu() {
+        let Some(tag) = m10() else { return };
+        let numbers = |shown: bool| {
+            let mut state = page_on_airsupport_cov();
+            let (_, painted) = run_painted(&egui::Context::default(), &tag, &mut state, vec![Vec::new(); 2], egui::Modifiers::NONE, (TaskDensity::Standard, false, shown));
+            let cells: Vec<egui::Rect> = state.rows.iter().map(|row| row.2).collect();
+            painted
+                .iter()
+                .filter(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => text.galley.job.text.parse::<u32>().is_ok()
+                        && cells.iter().any(|cell| cell.contains(text.pos) && text.pos.x < cell.left() + 120.0),
+                    _ => false,
+                })
+                .count()
+        };
+        assert!(numbers(true) > 0, "shown by default");
+        assert_eq!(numbers(false), 0, "hidden");
+    }
+
+    /// A task with several flags shows a badge for each, as Sapien's
+    /// border and fill showed both: m10's tasks_4 latches on and is disabled.
+    #[test]
+    fn a_task_shows_every_flag_it_has_as_a_badge() {
+        let Some(tag) = m10() else { return };
+        let root = tag.root();
+        let objective = root.field(obj::OBJECTIVES_BLOCK).unwrap().as_block().unwrap().element(13).unwrap();
+        assert_eq!(string_id(&objective, "name"), "obj_3kiva_air_cov");
+        let tasks = objective.field("tasks").unwrap().as_block().unwrap();
+        let badges = |name: &str| {
+            let task = (0..tasks.len()).map(|t| tasks.element(t).unwrap()).find(|task| string_id(task, "name") == name).unwrap();
+            flag_badges(&task).map(|(_, label, _)| label).collect::<Vec<_>>()
+        };
+        assert_eq!(badges("tasks_4"), ["L+", "X"]);
+        assert_eq!(badges("gate_banshees"), ["G"]);
+        assert!(badges("tasks_3").is_empty());
+    }
+
+    /// A task's flag badges sit at its Task cell's right end, past its
+    /// name, inside the cell: m10's tasks_4 shows L+ then X.
+    #[test]
+    fn flag_badges_sit_at_the_task_cells_right_end() {
+        let Some(tag) = m10() else { return };
+        let mut state = ObjectivesViewState { active: true, objective: 13, ..Default::default() };
+        let (_, painted) = run_painted(&egui::Context::default(), &tag, &mut state, vec![Vec::new(); 2], egui::Modifiers::NONE, (TaskDensity::Standard, true, true));
+        let root = tag.root();
+        let objective = root.field(obj::OBJECTIVES_BLOCK).unwrap().as_block().unwrap().element(13).unwrap();
+        let tasks = objective.field("tasks").unwrap().as_block().unwrap();
+        let t = (0..tasks.len()).find(|&t| string_id(&tasks.element(t).unwrap(), "name") == "tasks_4").unwrap();
+        let cell = state.rows.iter().find(|row| row.0 == t).unwrap().2;
+        let label = |want: &str| {
+            painted.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == want && cell.y_range().contains(text.pos.y) => Some(text.pos.x),
+                _ => None,
+            })
+        };
+        let (on, x) = (label("L+").expect("L+"), label("X").expect("X"));
+        assert!(on < x && x < cell.right(), "{on} {x} {cell:?}");
+        assert!(on > cell.center().x, "right-aligned");
+        // The name keeps its place after the priority, short of the badges.
+        let (priority, name) = (label("100").expect("its priority"), label("tasks_4").expect("its name"));
+        assert!(priority < name && name < on, "{priority} {name} {on}");
     }
 
     fn click(pos: egui::Pos2) -> Vec<Vec<egui::Event>> {
@@ -3765,16 +4406,16 @@ mod tests {
     }
 
     /// A task can be picked up anywhere along its row that isn't a control:
-    /// here by its flags cell, well right of its name.
+    /// here by the end of its Task cell, well right of its name.
     #[test]
     fn a_task_can_be_dragged_by_any_bare_part_of_its_row() {
         let Some(tag) = m10() else { return };
         let mut state = page_on_airsupport_cov();
         run(&tag, &mut state, vec![Vec::new(); 2]);
         let (row, _) = rects(&state, 1);
-        let flags = ColumnLayout::full(true).rects(row)[1].unwrap();
+        let task_cell = ColumnLayout::full(true).rects(row)[TASK_COLUMN].unwrap();
         let to = rects(&state, 0).0.center();
-        let ops = run(&tag, &mut state, drag(flags.center(), to));
+        let ops = run(&tag, &mut state, drag(task_cell.right_center() - egui::vec2(12.0, 0.0), to));
         assert_eq!(ops.last().map(|op| op.edit.clone()), Some(ObjectiveEdit::DropInto { task: 1, parent: 0 }));
     }
 
@@ -3794,6 +4435,125 @@ mod tests {
         let edits: Vec<_> = ops.iter().map(|op| op.edit.clone()).collect();
         assert_eq!(edits, vec![ObjectiveEdit::ToggleTie { task: 4 }]);
         assert_eq!(state.selected, None, "the gap is not part of either row");
+    }
+
+    /// The line between two rows, past the priority blocks, inserts a new
+    /// task there: below tasks_4, in its parent's list, and selects it.
+    #[test]
+    fn clicking_between_rows_inserts_a_task_there() {
+        let Some(tag) = m10() else { return };
+        let mut state = page_on_airsupport_cov();
+        run(&tag, &mut state, vec![Vec::new(); 2]);
+        let (upper, _) = rects(&state, 4);
+        let (lower, _) = rects(&state, 3);
+        let between = egui::pos2(upper.center().x, (upper.bottom() + lower.top()) / 2.0);
+        let ops = run(&tag, &mut state, quick_click(between));
+        let tree = obj::read_task_tree(obj::objective(&tag, 2).unwrap()).unwrap();
+        let parent = tree.node(4).and_then(|n| n.parent);
+        let at = tree.children(parent).iter().position(|&t| t == 4).unwrap() + 1;
+        assert_eq!(edits(&ops), vec![ObjectiveEdit::AddTask { parent, at }]);
+        assert_eq!(state.selected, Some(tree.len()), "the new task is selected");
+    }
+
+    /// Several moving tasks land together, in the table's order: above a
+    /// row, below it, or as its last children; never into one of them.
+    #[test]
+    fn several_tasks_drop_together_in_order() {
+        let Some(tag) = m10() else { return };
+        let tree = obj::read_task_tree(obj::objective(&tag, 2).unwrap()).unwrap();
+        let tops = tree.children(None).to_vec();
+        assert_eq!(tops.len(), 3, "{tops:?}");
+        // Picked out of order, moved in the table's.
+        let moving = moving_tasks(&tree, &[tops[2], tops[1]], tops[2]);
+        assert_eq!(moving, vec![tops[1], tops[2]]);
+        assert_eq!(moving_tasks(&tree, &[tops[2], tops[1]], tops[0]), vec![tops[0]], "an unselected row moves alone");
+        let applied = |spot, target| {
+            let mut sim = tree.clone();
+            for edit in plan_drop(&tree, &moving, target, spot, false).unwrap() {
+                match edit {
+                    ObjectiveEdit::DropBetween { task, parent, at } => sim.move_between(task, parent, at).map(|_| ()).unwrap(),
+                    ObjectiveEdit::DropInto { task, parent } => sim.move_into(task, parent).map(|_| ()).unwrap(),
+                    other => panic!("{other:?}"),
+                }
+            }
+            sim
+        };
+        let before = applied(DropSpot::Before, tops[0]);
+        assert_eq!(before.children(None)[..3], [tops[1], tops[2], tops[0]]);
+        // Below the first, from below it: where they were, in order.
+        let after = applied(DropSpot::After, tops[0]);
+        assert_eq!(after.children(None)[..3], [tops[0], tops[1], tops[2]]);
+        let onto = applied(DropSpot::Onto, tops[0]);
+        assert!(onto.children(Some(tops[0])).ends_with(&[tops[1], tops[2]]));
+        assert!(plan_drop(&tree, &moving, tops[1], DropSpot::Before, false).is_none(), "not onto itself");
+    }
+
+    /// Dragging one of several selected rows moves them all, and they stay
+    /// selected.
+    #[test]
+    fn dragging_a_selected_row_moves_the_whole_selection() {
+        let Some(tag) = m10() else { return };
+        let tree = obj::read_task_tree(obj::objective(&tag, 2).unwrap()).unwrap();
+        let tops = tree.children(None).to_vec();
+        let mut state = page_on_airsupport_cov();
+        run(&tag, &mut state, vec![Vec::new(); 2]);
+        state.select_all_of([tops[1], tops[2]]);
+        state.keyboard = true;
+        let from = rects(&state, tops[2]).1.center();
+        let target = rects(&state, tops[0]).0;
+        // Near the top of the row: before it.
+        let to = egui::pos2(target.center().x, target.top() + 3.0);
+        let ops = run(&tag, &mut state, drag(from, to));
+        let expected = plan_drop(&tree, &[tops[1], tops[2]], tops[0], DropSpot::Before, false).unwrap();
+        assert_eq!(edits(&ops), expected);
+        assert_eq!(state.picked_tasks(), { let mut both = vec![tops[1], tops[2]]; both.sort_unstable(); both });
+    }
+
+    /// With tasks copied, the menu's Insert entries put them in: below the
+    /// task as Paste does, or above it, below the sibling before it; above
+    /// a list's first task they go below it and move up to the start.
+    #[test]
+    fn copied_tasks_insert_above_or_below() {
+        let Some(tag) = m10() else { return };
+        let tree = obj::read_task_tree(obj::objective(&tag, 2).unwrap()).unwrap();
+        let tops = tree.children(None).to_vec();
+        let apply = |state: &mut ObjectivesViewState, action| {
+            let mut ops = Vec::new();
+            with_test_edit_context(|edit| {
+                edit.structure_locked = false;
+                state.task_action = Some(action);
+                apply_task_action(&tag, &tree, state, edit);
+                ops = edit.ops.objective_ops.clone();
+            });
+            edits(&ops)
+        };
+        let copied = || {
+            let mut state = page_on_airsupport_cov();
+            state.clipboard = Some(CopiedTasks(obj::copy_tasks(&tag, 2, &[tops[2]]).unwrap().into()));
+            state
+        };
+        let mut state = copied();
+        state.select_only(tops[2]);
+        match apply(&mut state, TaskAction::PasteAbove).as_slice() {
+            [ObjectiveEdit::PasteTasks { place, .. }] => assert_eq!(*place, obj::PastePlace::After(Some(tops[1]))),
+            other => panic!("{other:?}"),
+        }
+        let mut state = copied();
+        state.select_only(tops[2]);
+        match apply(&mut state, TaskAction::Paste).as_slice() {
+            [ObjectiveEdit::PasteTasks { place, .. }] => assert_eq!(*place, obj::PastePlace::After(Some(tops[2]))),
+            other => panic!("{other:?}"),
+        }
+        let mut state = copied();
+        state.select_only(tops[0]);
+        match apply(&mut state, TaskAction::PasteAbove).as_slice() {
+            [ObjectiveEdit::PasteTasks { place, .. }, ObjectiveEdit::DropBetween { task, parent, at }] => {
+                assert_eq!(*place, obj::PastePlace::After(Some(tops[0])));
+                assert_eq!((*task, *parent, *at), (tree.len(), None, 0));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(state.picked_tasks(), vec![tree.len()]);
     }
 
     /// The Conditions box's popped-out editor: Enter saves what was typed
@@ -4025,6 +4785,45 @@ mod tests {
         assert_eq!(state.picked_tasks(), vec![1], "outside it");
     }
 
+    /// The menu's priority entries: Same Priority as Task Above joins the
+    /// task's block to the one above it, and Own Priority splits it from
+    /// both neighbours, for every selected task at once.
+    #[test]
+    fn the_task_menu_links_and_unlinks_priorities() {
+        let Some(tag) = m10() else { return };
+        let tree = obj::read_task_tree(obj::objective(&tag, 2).unwrap()).unwrap();
+        let apply = |picked: &[usize], action| {
+            let mut state = page_on_airsupport_cov();
+            for &t in picked {
+                state.picked.insert(t);
+            }
+            state.selected = picked.first().copied();
+            let mut ops = Vec::new();
+            with_test_edit_context(|edit| {
+                state.task_action = Some(action);
+                apply_task_action(&tag, &tree, &mut state, edit);
+                ops = edit.ops.objective_ops.clone();
+            });
+            edits(&ops)
+        };
+        // tasks_3 sits below tasks_4 at its own priority (99 under 100).
+        assert_eq!(tree.tie_below(4), Some((3, false)));
+        assert_eq!(apply(&[3], TaskAction::LinkAbove), vec![ObjectiveEdit::ToggleTie { task: 4 }]);
+        assert!(apply(&[3], TaskAction::OwnPriority).is_empty(), "already on its own");
+        assert!(tie_toggles(&tree, &[3], TiePick::Own).is_empty());
+        // Once tied, Own Priority splits them again, from either task.
+        let mut tied = tree.clone();
+        tied.toggle_tie(4).unwrap();
+        assert_eq!(tie_toggles(&tied, &[3], TiePick::Own), vec![4]);
+        assert_eq!(tie_toggles(&tied, &[4], TiePick::Own), vec![4]);
+        assert!(tie_toggles(&tied, &[3], TiePick::LinkAbove).is_empty(), "already linked");
+        // Both selected: the one seam between them, once.
+        assert_eq!(tie_toggles(&tied, &[3, 4], TiePick::Own), vec![4]);
+        // The first in a list has nothing above to link to.
+        let first = tree.children(None)[0];
+        assert!(tie_toggles(&tree, &[first], TiePick::LinkAbove).is_empty());
+    }
+
     /// What the task menu's own entries do: insert beside the task, add a
     /// child under it, cut, and rename (F2 too).
     #[test]
@@ -4056,8 +4855,9 @@ mod tests {
             vec![ObjectiveEdit::AddTask { parent: Some(task), at: usize::MAX }]
         );
         state.select_only(task);
-        assert_eq!(apply(&mut state, TaskAction::Cut), vec![ObjectiveEdit::DeleteTasks { tasks: vec![task] }]);
+        assert!(apply(&mut state, TaskAction::Cut).is_empty(), "a cut waits for its paste");
         assert_eq!(state.clipboard.as_ref().unwrap().0.len(), 1, "cut copies first");
+        assert!(state.marked.as_ref().is_some_and(|mark| mark.cut && mark.tasks == vec![task]));
         state.select_only(task);
         assert!(apply(&mut state, TaskAction::Rename).is_empty());
         assert!(matches!(state.renaming, Some((2, 2, _, false))), "{:?}", state.renaming);
@@ -4074,7 +4874,54 @@ mod tests {
         let at = rects(&state, task).1.center();
         run(&tag, &mut state, click(at));
         let ops = run(&tag, &mut state, vec![vec![egui::Event::Cut]]);
-        assert_eq!(edits(&ops), vec![ObjectiveEdit::DeleteTasks { tasks: vec![task] }]);
+        assert!(edits(&ops).is_empty(), "Ctrl+X waits for the paste too");
+        assert!(state.marked.as_ref().is_some_and(|mark| mark.cut));
+    }
+
+    /// A cut task stays until it is pasted: the paste then deletes it from
+    /// where it was and puts it below the selected task, counted after the
+    /// delete, and selects it. The cut is then over.
+    #[test]
+    fn a_cut_moves_its_tasks_when_pasted() {
+        let Some(tag) = m10() else { return };
+        let tree = obj::read_task_tree(obj::objective(&tag, 2).unwrap()).unwrap();
+        let mut state = page_on_airsupport_cov();
+        run(&tag, &mut state, vec![Vec::new(); 2]);
+        let at = rects(&state, 1).1.center();
+        run(&tag, &mut state, click(at));
+        assert!(run(&tag, &mut state, vec![vec![egui::Event::Cut], Vec::new()]).is_empty());
+        // Below task 3, which is 2 once task 1 (and anything under it) goes.
+        let at = rects(&state, 3).1.center();
+        run(&tag, &mut state, click(at));
+        let ops = run(&tag, &mut state, vec![vec![egui::Event::Paste(String::new())]]);
+        let gone = (0..tree.len()).filter(|&t| tree.is_within(t, 1)).count();
+        match edits(&ops).as_slice() {
+            [ObjectiveEdit::DeleteTasks { tasks }, ObjectiveEdit::PasteTasks { place, copies }] => {
+                assert_eq!(tasks, &vec![1]);
+                assert_eq!(*place, obj::PastePlace::After(Some(3 - (0..3).filter(|&t| tree.is_within(t, 1)).count())));
+                assert_eq!(copies.0.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(state.picked_tasks(), vec![tree.len() - gone]);
+        assert!(state.marked.is_none() && state.clipboard.is_none(), "the move is done");
+    }
+
+    /// A cut can't be pasted onto itself, and Escape ends it, leaving the
+    /// tasks where they were.
+    #[test]
+    fn a_cut_is_not_pasted_onto_itself_and_escape_ends_it() {
+        let Some(tag) = m10() else { return };
+        let mut state = page_on_airsupport_cov();
+        run(&tag, &mut state, vec![Vec::new(); 2]);
+        let at = rects(&state, 1).1.center();
+        run(&tag, &mut state, click(at));
+        run(&tag, &mut state, vec![vec![egui::Event::Cut], Vec::new()]);
+        assert!(run(&tag, &mut state, vec![vec![egui::Event::Paste(String::new())]]).is_empty());
+        assert!(state.marked.is_some(), "still pending");
+        run(&tag, &mut state, vec![vec![key(egui::Key::Escape, egui::Modifiers::NONE)], Vec::new()]);
+        assert!(state.marked.is_none(), "Escape ends the cut");
+        assert_eq!(state.picked_tasks(), vec![1], "and leaves the selection for a second Escape");
     }
 
     /// Ctrl+C copies the selection; Ctrl+V pastes it below the selected
@@ -4091,6 +4938,7 @@ mod tests {
         assert!(run(&tag, &mut state, vec![vec![egui::Event::Copy], Vec::new()]).is_empty());
         let copied: Vec<usize> = state.clipboard.as_ref().unwrap().0.iter().map(|copy| copy.source).collect();
         assert_eq!(copied, vec![2, 3], "in display order");
+        assert!(state.marked.as_ref().is_some_and(|mark| !mark.cut && mark.tasks == vec![2, 3]), "marked as copied");
 
         let at = rects(&state, 1).1.center();
         run(&tag, &mut state, click(at));

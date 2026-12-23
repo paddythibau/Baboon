@@ -65,4 +65,5 @@ pub(in crate::app) use recoloured_icons::{forget_icon_images, forget_recoloured_
 pub(in crate::app) mod search_field;
 pub(in crate::app) mod picker;
 pub(in crate::app) mod clipboard;
+pub(in crate::app) use clipboard::paint_clipboard_mark;
 pub(in crate::app) mod file_cache;

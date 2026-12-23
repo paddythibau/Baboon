@@ -70,7 +70,7 @@ use crate::core::document::ops::{BlockOp, BlockEdit, PendingFieldEdit};
 pub const CARD: CardDef = CardDef {
     id: CardId::HIERARCHY,
     title: "Hierarchy",
-    icon: ButtonIcon::Group,
+    icon: ButtonIcon::Hierarchy,
     games: GameSet::ALL,
     // The tree and the document's blocks need no level; placements and Go
     // To use it once it is there.
@@ -815,7 +815,7 @@ fn draw_single(
                                     (FolderAction::New, ButtonIcon::NewFolder, "New Folder Inside…"),
                                     (FolderAction::Rename, ButtonIcon::Rename, "Rename…"),
                                     (FolderAction::MoveHere, ButtonIcon::Move, "Move Selection Here"),
-                                    (FolderAction::Delete, ButtonIcon::Garbage, "Delete…"),
+                                    (FolderAction::Delete, ButtonIcon::DeleteFolder, "Delete…"),
                                 ] {
                                     let enabled = action != FolderAction::MoveHere || !selection.is_empty();
                                     let row = ui.add_enabled_ui(enabled, |ui| crate::app::browser::context_menu_icon_button(ui, icon, label));

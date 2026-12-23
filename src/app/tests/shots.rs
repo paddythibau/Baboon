@@ -490,8 +490,17 @@ fn app_shots_of_ai_objectives() {
     let Ok(clicks) = std::env::var("BABOON_SHOT_CLICK") else {
         return;
     };
-    // `r` before a click makes it a right-click.
+    // `r` before a click makes it a right-click; `h` only moves the pointer
+    // there, to show what hovering does.
     for click in clicks.split(';') {
+        if let Some(at) = click.trim().strip_prefix('h') {
+            let (x, y) = at.split_once(',').expect("x,y");
+            h.frame(vec![pointer_at(egui::pos2(x.trim().parse().unwrap(), y.trim().parse().unwrap()))]);
+            for _ in 0..3 {
+                h.frame(Vec::new());
+            }
+            continue;
+        }
         let (button, click) = match click.trim().strip_prefix('r') {
             Some(rest) => (egui::PointerButton::Secondary, rest),
             None => (egui::PointerButton::Primary, click),

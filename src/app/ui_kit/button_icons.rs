@@ -160,6 +160,27 @@ pub(in crate::app) enum ButtonIcon {
     Objectives,
     NewTag,
     TableView,
+    /// A table's row densities: rules closer together or further apart
+    /// (placeholders).
+    DensityCompact,
+    DensityDefault,
+    DensityComfortable,
+    /// Two chain links joined: tasks sharing a priority.
+    Link,
+    /// A chain broken in two: a task on a priority of its own.
+    Unlink,
+    /// A folder with a red cross: deleting a folder.
+    DeleteFolder,
+    /// A tag with a red cross: deleting a tag.
+    DeleteTag,
+    /// Nested rows: a tree of things, such as a level's Hierarchy.
+    Hierarchy,
+    /// A magnifier with a plus: zoom settings.
+    Zoom,
+    /// Rows striped edge to edge.
+    RowsBanded,
+    /// Rows spaced apart.
+    RowsSpaced,
     /// The Layout menu's: a layout's panes round the picture, drawn from
     /// its shape.
     Layout(super::pane_layouts::LayoutShape),
@@ -295,6 +316,17 @@ pub(in crate::app) fn button_icon_svg(icon: ButtonIcon) -> &'static str {
         ButtonIcon::Objectives => include_root_str!("assets/tag icons/Objectives.svg"),
         ButtonIcon::NewTag => include_root_str!("assets/Button Icons/New Tag.svg"),
         ButtonIcon::TableView => include_root_str!("assets/Button Icons/Table View.svg"),
+        ButtonIcon::DensityCompact => include_root_str!("assets/Button Icons/Density Compact.svg"),
+        ButtonIcon::DensityDefault => include_root_str!("assets/Button Icons/Density Default.svg"),
+        ButtonIcon::DensityComfortable => include_root_str!("assets/Button Icons/Density Comfortable.svg"),
+        ButtonIcon::Link => include_root_str!("assets/Button Icons/Link.svg"),
+        ButtonIcon::Unlink => include_root_str!("assets/Button Icons/Unlink.svg"),
+        ButtonIcon::DeleteFolder => include_root_str!("assets/Button Icons/Delete Folder.svg"),
+        ButtonIcon::DeleteTag => include_root_str!("assets/Button Icons/Delete Tag.svg"),
+        ButtonIcon::Hierarchy => include_root_str!("assets/Button Icons/Hierarchy.svg"),
+        ButtonIcon::Zoom => include_root_str!("assets/Button Icons/Zoom.svg"),
+        ButtonIcon::RowsBanded => include_root_str!("assets/Button Icons/Rows Banded.svg"),
+        ButtonIcon::RowsSpaced => include_root_str!("assets/Button Icons/Rows Spaced.svg"),
         // Drawn from its shape (`recolored_icon_svg`): the bare frame here.
         ButtonIcon::Layout(_) => LAYOUT_FRAME_SVG,
         ButtonIcon::View => include_root_str!("assets/Button Icons/View.svg"),
@@ -313,6 +345,13 @@ pub(in crate::app) fn button_icon_svg(icon: ButtonIcon) -> &'static str {
         ButtonIcon::FolderOpen => include_root_str!("assets/Button Icons/Folder - open.svg"),
         ButtonIcon::NewFolder => include_root_str!("assets/Button Icons/New Folder.svg"),
     }
+}
+
+/// A line between groups of buttons in a toolbar, as tall as a button, in
+/// the edge colour cards and groups have.
+pub(in crate::app) fn toolbar_divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, BUTTON_HEIGHT), egui::Sense::hover());
+    ui.painter().vline(rect.center().x, rect.y_range(), egui::Stroke::new(1.0, foundation_group_edge()));
 }
 
 pub(in crate::app) fn paint_button_icon_at(ui: &Ui, icon: ButtonIcon, rect: egui::Rect, color: Color32) {

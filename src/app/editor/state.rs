@@ -931,6 +931,13 @@ pub(in crate::app) struct FieldEditContext<'a> {
     /// Shader pages draw the Classic grid, with Default and Override columns,
     /// rather than the Simplified one. The tabs over a shader page set it.
     pub(in crate::app) shader_grid_classic: bool,
+    /// The AI Objectives task rows' density: the task table's View menu
+    /// sets it, saved as a preference.
+    pub(in crate::app) task_density: crate::app::prefs::TaskDensity,
+    /// The task rows spaced apart rather than banded: the View menu's Rows.
+    pub(in crate::app) task_rows_spaced: bool,
+    /// Task rows show their priority numbers: the View menu's checkbox.
+    pub(in crate::app) task_show_priority: bool,
     /// What a string-list editor reads and sets (see [`StringListContext`]).
     pub(in crate::app) string_list: StringListContext,
     pub(in crate::app) buffers: &'a mut EditDrafts,
@@ -1393,6 +1400,9 @@ impl<'a> FieldEditContext<'a> {
             show_block_sizes: false,
             hud_message_usage: Default::default(),
             shader_grid_classic: false,
+            task_density: Default::default(),
+            task_rows_spaced: true,
+            task_show_priority: true,
             string_list: StringListContext::default(),
             document_revision: (0, 0),
             buffers: &mut sinks.buffers,

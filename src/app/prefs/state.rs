@@ -17,6 +17,50 @@ pub(in crate::app) enum NestedDefault {
     Expanded,
 }
 
+/// How much room the AI Objectives task table leaves above and below each
+/// task row's controls: the table's View menu sets it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(in crate::app) enum TaskDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl TaskDensity {
+    pub(in crate::app) const ALL: [TaskDensity; 3] = [TaskDensity::Compact, TaskDensity::Standard, TaskDensity::Comfortable];
+
+    pub(in crate::app) fn label(self) -> &'static str {
+        match self {
+            TaskDensity::Compact => "Compact",
+            TaskDensity::Standard => "Default",
+            TaskDensity::Comfortable => "Comfortable",
+        }
+    }
+
+    /// As the preferences write it.
+    pub(in crate::app) fn key(self) -> &'static str {
+        match self {
+            TaskDensity::Compact => "compact",
+            TaskDensity::Standard => "default",
+            TaskDensity::Comfortable => "comfortable",
+        }
+    }
+
+    pub(in crate::app) fn from_key(key: Option<&str>) -> Option<Self> {
+        Self::ALL.into_iter().find(|density| Some(density.key()) == key)
+    }
+
+    /// The room above and below a row's controls.
+    pub(in crate::app) fn inset(self) -> f32 {
+        match self {
+            TaskDensity::Compact => 2.0,
+            TaskDensity::Standard => 5.0,
+            TaskDensity::Comfortable => 8.0,
+        }
+    }
+}
+
 impl NestedDefault {
     pub(in crate::app) const ALL: [NestedDefault; 3] = [
         NestedDefault::Schema,
@@ -323,6 +367,13 @@ pub(in crate::app) struct GuiPrefs {
     /// rather than the Simplified one (a single Value column). The Material
     /// Editor is always Simplified.
     pub(in crate::app) shader_grid_classic: bool,
+    /// The AI Objectives task rows' density.
+    pub(in crate::app) task_density: TaskDensity,
+    /// The AI Objectives task rows spaced apart, each in the band's colour
+    /// (gates darker), rather than banded edge to edge.
+    pub(in crate::app) task_rows_spaced: bool,
+    /// Each AI Objectives task row's priority number, before its name.
+    pub(in crate::app) task_show_priority: bool,
     /// Show angle fields in degrees, as Guerilla does, rather than the
     /// radians they hold on disk. Default on: it is what every other Halo
     /// tool shows, and what the field names themselves claim.
@@ -448,6 +499,9 @@ impl Clone for GuiPrefs {
             string_list_checkboxes: self.string_list_checkboxes,
             string_list_wrap_text: self.string_list_wrap_text,
             shader_grid_classic: self.shader_grid_classic,
+            task_density: self.task_density,
+            task_rows_spaced: self.task_rows_spaced,
+            task_show_priority: self.task_show_priority,
             angles_in_degrees: self.angles_in_degrees,
             scroll_to_cycle_dropdowns: self.scroll_to_cycle_dropdowns,
             confirm_container_overwrite: self.confirm_container_overwrite,
@@ -559,6 +613,9 @@ impl Default for GuiPrefs {
             string_list_checkboxes: false,
             string_list_wrap_text: false,
             shader_grid_classic: false,
+            task_density: TaskDensity::Standard,
+            task_rows_spaced: true,
+            task_show_priority: true,
             angles_in_degrees: true,
             scroll_to_cycle_dropdowns: true,
             confirm_container_overwrite: true,

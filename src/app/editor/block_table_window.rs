@@ -376,24 +376,7 @@ fn draw_block_table(
                                     rect.max.x = band_right;
                                     // Clear of the window's border at the sides.
                                     let rect = rect.intersect(mark_painter.clip_rect()).shrink2(Vec2::new(3.0, 1.0));
-                                    if rect.is_positive() && rect.is_finite() {
-                                        // Marching only while the app has focus, as the
-                                        // Strings table's does: a copy mark can stay up
-                                        // indefinitely, and 30 repaints a second behind
-                                        // another window kept the app from idling.
-                                        let animate = ctx.input(|input| input.focused);
-                                        let offset = if animate {
-                                            ctx.input(|input| (input.time * 18.0).rem_euclid(12.0) as f32)
-                                        } else {
-                                            0.0
-                                        };
-                                        mark_painter.extend(egui::Shape::dashed_line_with_offset(
-                                            &[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()],
-                                            Stroke::new(1.6, color), &[6.0], &[6.0], offset));
-                                        if animate {
-                                            ctx.request_repaint_after(std::time::Duration::from_millis(33));
-                                        }
-                                    }
+                                    crate::app::ui_kit::paint_clipboard_mark(ctx, &mark_painter, rect, color);
                                 }
                                 if response.dnd_hover_payload::<BlockTableDrag>().is_some() {
                                     let below = ctx.pointer_hover_pos().is_some_and(|pos| pos.y > response.rect.center().y);

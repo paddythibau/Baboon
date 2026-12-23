@@ -273,6 +273,9 @@ fn prefs_from_value(value: &Value) -> GuiPrefs {
         string_list_checkboxes: value.get("string_list_checkboxes").and_then(Value::as_bool).unwrap_or(false),
         string_list_wrap_text: value.get("string_list_wrap_text").and_then(Value::as_bool).unwrap_or(false),
         shader_grid_classic: value.get("shader_grid_classic").and_then(Value::as_bool).unwrap_or(false),
+        task_density: TaskDensity::from_key(value.get("task_density").and_then(Value::as_str)).unwrap_or_default(),
+        task_rows_spaced: value.get("task_rows_spaced").and_then(Value::as_bool).unwrap_or(true),
+        task_show_priority: value.get("task_show_priority").and_then(Value::as_bool).unwrap_or(true),
         angles_in_degrees: value
             .get("angles_in_degrees")
             .and_then(Value::as_bool)
@@ -1110,6 +1113,9 @@ fn prefs_to_value(prefs: &GuiPrefs, first_run_complete: bool) -> Value {
     value["string_list_checkboxes"] = Value::Bool(prefs.string_list_checkboxes);
     value["string_list_wrap_text"] = Value::Bool(prefs.string_list_wrap_text);
     value["shader_grid_classic"] = Value::Bool(prefs.shader_grid_classic);
+    value["task_density"] = json!(prefs.task_density.key());
+    value["task_rows_spaced"] = json!(prefs.task_rows_spaced);
+    value["task_show_priority"] = json!(prefs.task_show_priority);
     value["reveal_active_tab_in_browser"] = Value::Bool(prefs.reveal_active_tab_in_browser);
     value["browser_search_scope"] = json!({
         "tags": prefs.browser_search_scope.tags,
@@ -1706,6 +1712,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn task_rows_start_at_the_default_density_and_remember_the_choice() {
+        assert_eq!(GuiPrefs::default().task_density, TaskDensity::Standard);
+        assert_eq!(prefs_from_value(&json!({})).task_density, TaskDensity::Standard);
+        assert_eq!(prefs_from_value(&json!({ "task_density": "roomy" })).task_density, TaskDensity::Standard, "an unknown name");
+        for density in TaskDensity::ALL {
+            let prefs = GuiPrefs { task_density: density, ..GuiPrefs::default() };
+            let saved = prefs_to_value(&prefs, false);
+            assert_eq!(prefs_from_value(&saved).task_density, density);
+        }
+        assert!(GuiPrefs::default().task_rows_spaced, "spaced to start with");
+        assert!(prefs_from_value(&json!({})).task_rows_spaced);
+        let banded = GuiPrefs { task_rows_spaced: false, ..GuiPrefs::default() };
+        assert!(!prefs_from_value(&prefs_to_value(&banded, false)).task_rows_spaced);
+        assert!(GuiPrefs::default().task_show_priority && prefs_from_value(&json!({})).task_show_priority, "numbers shown to start with");
+        let hidden = GuiPrefs { task_show_priority: false, ..GuiPrefs::default() };
+        assert!(!prefs_from_value(&prefs_to_value(&hidden, false)).task_show_priority);
+    }
+
     // Every saved format Baboon reads, fed through the real readers from the
     // synthetic samples in `testdata/compat` (see its README; regenerate with
     // `gen_samples.py`). Old files must keep loading, files a newer build wrote
@@ -2049,6 +2074,9 @@ mod tests {
         prefs.string_list_checkboxes = !prefs.string_list_checkboxes;
         prefs.string_list_wrap_text = !prefs.string_list_wrap_text;
         prefs.shader_grid_classic = !prefs.shader_grid_classic;
+        prefs.task_density = TaskDensity::Comfortable;
+        prefs.task_rows_spaced = !prefs.task_rows_spaced;
+        prefs.task_show_priority = !prefs.task_show_priority;
         prefs.angles_in_degrees = !prefs.angles_in_degrees;
         prefs.scroll_to_cycle_dropdowns = !prefs.scroll_to_cycle_dropdowns;
         prefs.confirm_container_overwrite = !prefs.confirm_container_overwrite;
@@ -2138,6 +2166,9 @@ mod tests {
             string_list_checkboxes: _,
             string_list_wrap_text: _,
             shader_grid_classic: _,
+            task_density: _,
+            task_rows_spaced: _,
+            task_show_priority: _,
             angles_in_degrees: _,
             scroll_to_cycle_dropdowns: _,
             confirm_container_overwrite: _,

@@ -53,7 +53,7 @@ pub(in crate::app::browser) fn draw_folder_context_menu_contents(
                 clicked = Some(BrowserAction::RenameContainerFolder { rel: rel.clone() });
                 close_menu(ui);
             }
-            if context_menu_icon_button(ui, ButtonIcon::Garbage, "Delete folder").clicked() {
+            if context_menu_icon_button(ui, ButtonIcon::DeleteFolder, "Delete folder").clicked() {
                 clicked = Some(BrowserAction::DeleteContainerFolder { rel });
                 close_menu(ui);
             }
@@ -951,7 +951,7 @@ pub(in crate::app) fn loose_folder_transfer_menu_items(
                 label: label.to_owned(),
             });
         }
-        if context_menu_primary_button(ui, ButtonIcon::Garbage, "Delete", enabled, width)
+        if context_menu_primary_button(ui, ButtonIcon::DeleteFolder, "Delete", enabled, width)
             .on_hover_text("Delete this folder after reviewing its tags and outside references")
             .clicked()
         {

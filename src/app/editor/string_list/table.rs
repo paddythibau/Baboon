@@ -998,18 +998,7 @@ pub(super) fn draw_entry_row(
         // The sizing pass can offer effectively unbounded table
         // cells. Bound the path before generating individual dashes.
         let rect = row_response.rect.intersect(row_painter.clip_rect()).intersect(ctx.content_rect()).shrink(1.0);
-        if rect.is_positive() && rect.is_finite() {
-            let offset = ctx.input(|input| (input.time * 18.0).rem_euclid(12.0) as f32);
-            let outline = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
-            let stroke = egui::Stroke::new(1.6, active.border_color());
-            row_painter.extend(egui::Shape::dashed_line_with_offset(&outline, stroke, &[6.0], &[6.0], offset));
-            // The marching border animates only while the window
-            // has focus; copy mode can stay on indefinitely, and
-            // 30 repaints a second behind another window is waste.
-            if ctx.input(|input| input.focused) {
-                ctx.request_repaint_after(std::time::Duration::from_millis(33));
-            }
-        }
+        crate::app::ui_kit::paint_clipboard_mark(ctx, row_painter, rect, active.border_color());
     }
     if let Some(heights) = &heights {
         let height = text_cells.iter().map(|(cell, ..)| cell.rect.height() + 12.0).fold(ROW_HEIGHT, f32::max);

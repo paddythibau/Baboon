@@ -564,6 +564,9 @@ pub(in crate::app) fn draw_tag_body(
         expert_mode,
         show_block_sizes: cx.model.prefs.show_block_sizes,
         shader_grid_classic: cx.model.prefs.shader_grid_classic,
+        task_density: cx.model.prefs.task_density,
+        task_rows_spaced: cx.model.prefs.task_rows_spaced,
+        task_show_priority: cx.model.prefs.task_show_priority,
         string_list: StringListContext {
             checkboxes: cx.model.prefs.string_list_checkboxes,
             wrap_text: cx.model.prefs.string_list_wrap_text,
@@ -750,6 +753,18 @@ pub(in crate::app) fn draw_tag_body(
         if edit_context.expert_mode != cx.model.prefs.expert_mode {
             let expert = edit_context.expert_mode;
             cx.edit_prefs(move |prefs| prefs.expert_mode = expert);
+        }
+        if edit_context.task_density != cx.model.prefs.task_density {
+            let density = edit_context.task_density;
+            cx.edit_prefs(move |prefs| prefs.task_density = density);
+        }
+        if edit_context.task_rows_spaced != cx.model.prefs.task_rows_spaced {
+            let spaced = edit_context.task_rows_spaced;
+            cx.edit_prefs(move |prefs| prefs.task_rows_spaced = spaced);
+        }
+        if edit_context.task_show_priority != cx.model.prefs.task_show_priority {
+            let shown = edit_context.task_show_priority;
+            cx.edit_prefs(move |prefs| prefs.task_show_priority = shown);
         }
         if edit_context.shader_grid_classic != cx.model.prefs.shader_grid_classic {
             let classic = edit_context.shader_grid_classic;

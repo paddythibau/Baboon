@@ -900,6 +900,14 @@ color_accessors! {
     /// Colour for a tag or folder holding edits that are not written into the game.
     /// The same goldenrod the workspace tab is tinted with.
     modified_text => DiffModified,
+    /// The AI Objectives task table's flag badges: a disabled task's.
+    objective_flag_disabled => StatusError,
+    /// A task that latches off.
+    objective_flag_latch_off => StatusWarning,
+    /// A task that latches on.
+    objective_flag_latch_on => StatusSuccess,
+    /// A single-use task.
+    objective_flag_single_use => FieldHelpText,
     /// An open folder's icon in the tag tree.
     open_folder_icon => TreeFolderOpenIcon,
     /// Errors in Chimp's document view and the Model Preview's panels.
@@ -1073,6 +1081,35 @@ pub(in crate::app) fn navigation_title_text(accent: Color32) -> Color32 {
     if is_dark_mode() { accent } else { text_dark() }
 }
 
+/// A gate task's row in the AI Objectives table's Spaced rows: the row
+/// background, darker in either appearance, so a gate stands out from the
+/// tasks under it (as the table first drew gates).
+pub(in crate::app) fn objective_gate_fill() -> Color32 {
+    let row = themes::color(themes::Token::RowBackground);
+    let by = if is_dark_mode() { 0.55 } else { 0.88 };
+    let scale = |c: u8| (f32::from(c) * by).round() as u8;
+    Color32::from_rgba_premultiplied(scale(row.r()), scale(row.g()), scale(row.b()), row.a())
+}
+
+/// The outline round the AI Objectives page's priority stripes a hovered
+/// chain chip would join or split: white over dark, black over light, at
+/// half strength so the stripe's colour still shows.
+pub(in crate::app) fn priority_stripe_outline() -> Color32 {
+    let ink = if is_dark_mode() { Color32::WHITE } else { Color32::BLACK };
+    ink.gamma_multiply(0.5)
+}
+
+/// `base` taken `amount` of the way toward `tint`'s hue, at `base`'s own
+/// brightness: a tinted band of a striped table stays as light or dark as
+/// the band, so the stripes still read.
+pub(in crate::app) fn tint_keeping_brightness(base: Color32, tint: Color32, amount: f32) -> Color32 {
+    let luma = |colour: Color32| 0.2126 * f32::from(colour.r()) + 0.7152 * f32::from(colour.g()) + 0.0722 * f32::from(colour.b());
+    let mixed = base.lerp_to_gamma(tint, amount);
+    let scale = luma(base) / luma(mixed).max(1.0);
+    let channel = |value: u8| (f32::from(value) * scale).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(channel(mixed.r()), channel(mixed.g()), channel(mixed.b()), base.a())
+}
+
 /// Text naming copied or cut rows, in their mark's hue: halfway to the text
 /// colour, so a bright yellow or blue still reads on a footer.
 pub(in crate::app) fn clipboard_mark_text(mark: Color32) -> Color32 {
@@ -1233,6 +1270,23 @@ pub(in crate::app) fn keyword_pill_colours(
 
 #[cfg(test)]
 mod tests {
+    /// A tinted band moves toward the tint's hue but keeps its own
+    /// brightness, so a dark band stays darker than a light one, both
+    /// tinted; control: plain mixing brightens the dark band past that.
+    #[test]
+    fn a_tint_keeps_the_bands_brightness() {
+        let luma = |colour: Color32| 0.2126 * f32::from(colour.r()) + 0.7152 * f32::from(colour.g()) + 0.0722 * f32::from(colour.b());
+        let (dark, light) = (Color32::from_gray(43), Color32::from_gray(55));
+        let green = Color32::from_rgb(60, 200, 90);
+        for band in [dark, light] {
+            let tinted = tint_keeping_brightness(band, green, 0.35);
+            assert!((luma(tinted) - luma(band)).abs() <= 1.0, "{band:?} -> {tinted:?}");
+            assert!(tinted.g() > tinted.r() && tinted.g() > tinted.b(), "greener: {tinted:?}");
+        }
+        assert!(luma(tint_keeping_brightness(dark, green, 0.35)) < luma(tint_keeping_brightness(light, green, 0.35)));
+        assert!(luma(dark.lerp_to_gamma(green, 0.35)) > luma(light), "mixing alone muddies the bands");
+    }
+
     use super::*;
 
     /// A swatch's checker is the background and one repeating textured
