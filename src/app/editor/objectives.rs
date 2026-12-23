@@ -780,6 +780,10 @@ pub(in crate::app) fn draw_objectives_page(
     };
     let objectives_path = append_field_path_for("", &objectives_field);
     let count = obj::objective_count(tag);
+    // Open, for a move or delete to renumber what they name.
+    if edit.editable && !edit.structure_locked {
+        edit.out.hold_documents.extend(objective_user_tags(tag, edit.game));
+    }
     if let Some(name) = state.follow.take()
         && let Some(o) = (0..count).find(|&o| obj::objective(tag, o).is_some_and(|objective| string_id(&objective, "name") == name))
         && o != state.objective
@@ -846,6 +850,10 @@ pub(in crate::app) fn draw_objectives_window(
     };
     let objectives_path = append_field_path_for("", &objectives_field);
     let count = obj::objective_count(tag);
+    // Open, for a move or delete to renumber what they name.
+    if edit.editable && !edit.structure_locked {
+        edit.out.hold_documents.extend(objective_user_tags(tag, edit.game));
+    }
     state.objective = state.objective.min(count.saturating_sub(1));
     state.compact = true;
     let page = ui
@@ -922,6 +930,105 @@ fn draw_objective_list(ui: &mut Ui, tag: &TagFile, state: &mut ObjectivesViewSta
     }
 }
 
+/// The level's resource tags that number the scenario's objectives without
+/// holding a copy of them (a performance's tasks name theirs): held open
+/// while the page shows, so a move or delete can renumber them too.
+const OBJECTIVE_USERS: [&str; 1] = ["scenario_performances_resource"];
+
+/// The `(group, path)` of each of `tag`'s resource tags in
+/// [`OBJECTIVE_USERS`].
+fn objective_user_tags(tag: &TagFile, game: Option<GameId>) -> Vec<(String, String)> {
+    let Some(game) = game else { return Vec::new() };
+    let mut tags: Vec<(String, String)> = Vec::new();
+    for (reference, _) in blam_sim::scenario::scenario_resources::resource_references(tag.root(), game) {
+        let group = blam_sim::tag_files::reference_group_name(&reference);
+        if OBJECTIVE_USERS.contains(&group) && !tags.iter().any(|(g, p)| g == group && p.eq_ignore_ascii_case(&reference.path)) {
+            tags.push((group.to_owned(), reference.path));
+        }
+    }
+    tags
+}
+
+/// The field edits that keep `resource`'s numbers for the scenario's
+/// objectives (fields indexing a block of `objectives`' definition that
+/// `resource` doesn't hold itself) on the objectives they named, once
+/// objective `old` is at `new_index(old)` (`None`: deleted, so none).
+fn renumbered_objectives(resource: &TagFile, objectives: &str, new_index: &dyn Fn(usize) -> Option<usize>) -> Vec<PendingFieldEdit> {
+    fn walk(
+        holder: blam_tags::TagStruct<'_>,
+        prefix: &str,
+        objectives: &str,
+        new_index: &dyn Fn(usize) -> Option<usize>,
+        edits: &mut Vec<PendingFieldEdit>,
+    ) {
+        for field in holder.fields_all() {
+            let path = append_field_path_for(prefix, &field);
+            if let Some(block) = field.as_block() {
+                for (i, element) in block.iter().enumerate() {
+                    walk(element, &format!("{path}[{i}]"), objectives, new_index, edits);
+                }
+            } else if let Some(array) = field.as_array() {
+                for (i, element) in array.iter().enumerate() {
+                    walk(element, &format!("{path}[{i}]"), objectives, new_index, edits);
+                }
+            } else if let Some(inner) = field.as_struct() {
+                walk(inner, &path, objectives, new_index, edits);
+            } else if field.definition().block_index_target().is_some_and(|target| target.name() == objectives)
+                && let Some(old) = field.value().and_then(|value| value.int_any()).and_then(|value| usize::try_from(value).ok())
+            {
+                let new = new_index(old).map_or(-1, |new| new as i64);
+                if new != old as i64 {
+                    edits.push(PendingFieldEdit { path, input: new.to_string() });
+                }
+            }
+        }
+    }
+    let mut edits = Vec::new();
+    if resource.root().field(obj::OBJECTIVES_BLOCK).is_none() {
+        walk(resource.root(), "", objectives, new_index, &mut edits);
+    }
+    edits
+}
+
+/// Renumber the objectives the level's resource tags name (see
+/// [`OBJECTIVE_USERS`]) as `new_index` says, each tag's edits one `label`
+/// step in its own history. An error, and nothing queued, while one of them
+/// isn't open yet.
+fn renumber_objective_users(
+    tag: &TagFile,
+    edit: &mut FieldEditContext<'_>,
+    label: &'static str,
+    new_index: &dyn Fn(usize) -> Option<usize>,
+) -> Result<(), String> {
+    let Some(objectives) = tag.root().field(obj::OBJECTIVES_BLOCK).and_then(|field| field.definition().as_block()).map(|block| block.name()) else {
+        return Ok(());
+    };
+    let mut steps = Vec::new();
+    for (group, path) in objective_user_tags(tag, edit.game) {
+        let Some(document) = edit.open_tags.and_then(|open| open.open_document(&group, &path)) else {
+            return Err(format!("The level's {path} is still opening. Try again in a moment."));
+        };
+        let pending = renumbered_objectives(document.tag, objectives, new_index);
+        if !pending.is_empty() {
+            steps.push(crate::app::editor::ElsewhereStep {
+                tag_key: document.key,
+                opened_at: document.layout,
+                label,
+                ops: crate::core::document::apply::DeferredOps { pending, ..Default::default() },
+            });
+        }
+    }
+    edit.out.labelled_steps_elsewhere.extend(steps);
+    Ok(())
+}
+
+/// Say `why` an objective edit was refused on the status line.
+fn refuse_objective_edit(edit: &mut FieldEditContext<'_>, why: String) {
+    if let Some(status) = edit.status.as_deref_mut() {
+        *status = crate::app::status::Status::error(why);
+    }
+}
+
 /// Queue the edits `dropped` makes: the objectives or editor folders block
 /// reordered (every index into it following) and, for an objective landing
 /// among another folder's, its folder set. The page follows the objective
@@ -929,20 +1036,30 @@ fn draw_objective_list(ui: &mut Ui, tag: &TagFile, state: &mut ObjectivesViewSta
 fn apply_list_drop(tag: &TagFile, state: &mut ObjectivesViewState, edit: &mut FieldEditContext<'_>, dropped: ListDrop) {
     let block_len = |path: &str| tag.root().field(path).and_then(|f| f.as_block()).map_or(0, |b| b.len());
     let (path, order) = match dropped {
-        ListDrop::Objective { o, before, folder } => {
-            if let Some(folder) = folder {
-                queue(edit, o, ObjectiveEdit::SetFolder { folder });
-            }
+        ListDrop::Objective { o, before, .. } => {
             (obj::OBJECTIVES_BLOCK, super::block_table_window::block_table_move_order(block_len(obj::OBJECTIVES_BLOCK), o, before))
         }
         ListDrop::Folder { f, before } => {
             (obj::EDITOR_FOLDERS_BLOCK, super::block_table_window::block_table_move_order(block_len(obj::EDITOR_FOLDERS_BLOCK), f, before))
         }
     };
-    if order.iter().enumerate().all(|(i, &x)| i == x) {
+    let moved = |old: usize| order.iter().position(|&x| x == old).unwrap_or(old);
+    let reordered = !order.iter().enumerate().all(|(i, &x)| i == x);
+    if let ListDrop::Objective { o, folder, .. } = dropped {
+        // Folders: each resource tag numbers its own copy of them. The
+        // objectives a resource tag numbers follow here first, or nothing
+        // moves.
+        if reordered && let Err(why) = renumber_objective_users(tag, edit, "Move Objective", &|old| Some(moved(old))) {
+            refuse_objective_edit(edit, why);
+            return;
+        }
+        if let Some(folder) = folder {
+            queue(edit, o, ObjectiveEdit::SetFolder { folder });
+        }
+    }
+    if !reordered {
         return;
     }
-    let moved = |old: usize| order.iter().position(|&x| x == old).unwrap_or(old);
     match dropped {
         ListDrop::Objective { .. } => {
             // Followed by name once the move lands (next frame); this frame
@@ -1607,11 +1724,22 @@ fn draw_list_dialog(ui: &Ui, tag: &TagFile, state: &mut ObjectivesViewState, edi
                 state.clear_selection();
             }
             ListDialog::DeleteObjective { objective } => {
-                queue(edit, *objective, ObjectiveEdit::DeleteObjective);
-                // The next objective takes its place; the page clamps past the end.
-                state.objective = *objective;
-                state.renaming_objective = None;
-                state.clear_selection();
+                let deleted = *objective;
+                let new_index = |old: usize| match old.cmp(&deleted) {
+                    std::cmp::Ordering::Less => Some(old),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some(old - 1),
+                };
+                match renumber_objective_users(tag, edit, "Delete Objective", &new_index) {
+                    Ok(()) => {
+                        queue(edit, deleted, ObjectiveEdit::DeleteObjective);
+                        // The next objective takes its place; the page clamps past the end.
+                        state.objective = deleted;
+                        state.renaming_objective = None;
+                        state.clear_selection();
+                    }
+                    Err(why) => refuse_objective_edit(edit, why),
+                }
             }
             ListDialog::CopyObjective { objective, keep } => copy_objective(ui.ctx(), tag, edit, *objective, *keep),
             ListDialog::PasteObjective { name, zone, folder, .. } => {
@@ -3902,6 +4030,7 @@ mod tests {
             edit.task_density = density;
             edit.task_rows_spaced = spaced;
             edit.task_show_priority = numbers;
+            edit.open_tags = m10_open();
             for (frame, events) in frames.into_iter().enumerate() {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 1100.0))),
@@ -4320,6 +4449,7 @@ mod tests {
             edit.group_tag = SCENARIO_GROUP;
             edit.game = Some(GameId::HaloReach);
             edit.structure_locked = false;
+            edit.open_tags = m10_open();
             apply_list_drop(tag, state, edit, dropped);
             ops = Some(std::mem::take(edit.ops));
         });
@@ -4399,6 +4529,7 @@ mod tests {
             edit.group_tag = SCENARIO_GROUP;
             edit.game = Some(GameId::HaloReach);
             edit.structure_locked = false;
+            edit.open_tags = m10_open();
             for (frame, events) in drag(from, to).into_iter().enumerate() {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 1100.0))),
@@ -4422,6 +4553,115 @@ mod tests {
         assert_eq!(order[at], 13);
         // The test's tag never takes the move, so the page stays on it.
         assert_eq!(state.objective, 13);
+    }
+
+    /// m10's performances resource, as the scenario names it.
+    fn m10_performances() -> Option<(String, String, TagFile)> {
+        let tag = m10()?;
+        let (group, path) = objective_user_tags(&tag, Some(GameId::HaloReach)).into_iter().next()?;
+        let file = blam_tags::paths::resolve_tag_path(&kit_tags(GameId::HaloReach), &path, &group);
+        Some((group, path, TagFile::read(file).unwrap()))
+    }
+
+    /// The objectives `tag`'s performances name, by name, in field order.
+    fn performance_objectives(resource: &TagFile, names: &[String]) -> Vec<Option<String>> {
+        let mut found = Vec::new();
+        let edits = renumbered_objectives(resource, "objectives_block", &|_| None);
+        for edit in &edits {
+            let value = resource.root().field_path(&edit.path).and_then(|field| field.value()).and_then(|value| value.int_any());
+            found.push(value.and_then(|v| usize::try_from(v).ok()).and_then(|v| names.get(v).cloned()));
+        }
+        found
+    }
+
+    /// Opened tags for a test: one resource document.
+    struct OneOpen(String, String, TagFile);
+
+    impl crate::app::editor::shader::OpenTags for OneOpen {
+        fn open_tag(&self, _group_tag: u32, _path: &str) -> Option<&TagFile> {
+            None
+        }
+
+        fn open_document(&self, extension: &str, path: &str) -> Option<crate::app::editor::shader::OpenDocument<'_>> {
+            (extension == self.0 && path.eq_ignore_ascii_case(&self.1)).then(|| crate::app::editor::shader::OpenDocument {
+                key: "performances".to_owned(),
+                tag: &self.2,
+                revision: (0, 0),
+                layout: Default::default(),
+            })
+        }
+    }
+
+    /// m10's performances resource as an open document, for the page to
+    /// renumber what it names: kept for the test run, as a test edit
+    /// context's borrows must outlive it.
+    fn m10_open() -> Option<&'static dyn crate::app::editor::shader::OpenTags> {
+        static OPEN: std::sync::OnceLock<Option<OneOpen>> = std::sync::OnceLock::new();
+        OPEN.get_or_init(|| m10_performances().map(|(group, path, tag)| OneOpen(group, path, tag)))
+            .as_ref()
+            .map(|open| open as &dyn crate::app::editor::shader::OpenTags)
+    }
+
+    #[test]
+    fn the_level_numbers_its_objectives_in_its_performances_resource() {
+        let Some(tag) = m10() else { return };
+        let users = objective_user_tags(&tag, Some(GameId::HaloReach));
+        assert_eq!(users.len(), 1, "{users:?}");
+        assert_eq!(users[0].0, "scenario_performances_resource");
+    }
+
+    /// Moving or deleting an objective renumbers the performances' tasks
+    /// too, so each still names the objective it did.
+    #[test]
+    fn a_performance_keeps_its_objective_through_a_move_and_a_delete() {
+        let Some(tag) = m10() else { return };
+        let Some((group, path, resource)) = m10_performances() else { return };
+        let count = obj::objective_count(&tag);
+        let names: Vec<String> = (0..count).map(|o| string_id(&obj::objective(&tag, o).unwrap(), "name")).collect();
+        let before = performance_objectives(&resource, &names);
+        assert!(!before.is_empty() && before.iter().all(Option::is_some), "{before:?}");
+        // Objective 22, which performances name, to the top.
+        let order = super::super::block_table_window::block_table_move_order(count, 22, 0);
+        let moved_names: Vec<String> = order.iter().map(|&o| names[o].clone()).collect();
+        let edits = renumbered_objectives(&resource, "objectives_block", &|old| order.iter().position(|&x| x == old));
+        assert!(!edits.is_empty());
+        let mut after = resource.clone();
+        let ops = crate::core::document::apply::DeferredOps { pending: edits, ..Default::default() };
+        crate::core::document::apply::apply_ops_to_tag(&mut after, ops, Some(GameId::HaloReach)).unwrap();
+        assert_eq!(performance_objectives(&after, &moved_names), before);
+        // Deleting objective 22: its performances name none; the rest follow.
+        let edits = renumbered_objectives(&resource, "objectives_block", &|old| match old.cmp(&22) {
+            std::cmp::Ordering::Less => Some(old),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(old - 1),
+        });
+        assert!(edits.iter().any(|edit| edit.input == "-1"));
+        // Through the page: one step in the resource's own history, or,
+        // with it not open yet, nothing at all and the reason said.
+        let open = OneOpen(group, path, resource);
+        for opened in [true, false] {
+            let mut status = crate::app::status::Status::info("");
+            let mut sinks = crate::app::editor::state::EditSinks::default();
+            let mut edit = FieldEditContext::read_only(&mut sinks, "test", "test");
+            edit.editable = true;
+            edit.group_tag = SCENARIO_GROUP;
+            edit.game = Some(GameId::HaloReach);
+            edit.structure_locked = false;
+            edit.status = Some(&mut status);
+            if opened {
+                edit.open_tags = Some(&open);
+            }
+            let mut state = ObjectivesViewState { active: true, objective: 22, ..Default::default() };
+            apply_list_drop(&tag, &mut state, &mut edit, ListDrop::Objective { o: 22, before: 0, folder: None });
+            let queued = Some((edit.out.labelled_steps_elsewhere.len(), edit.ops.block_ops.len()));
+            drop(edit);
+            if opened {
+                assert_eq!(queued, Some((1, 1)));
+            } else {
+                assert_eq!(queued, Some((0, 0)), "refused");
+                assert!(format!("{status:?}").contains("still opening"), "{status:?}");
+            }
+        }
     }
 
     #[test]
@@ -5404,3 +5644,4 @@ mod tests {
         assert!(state.picked_tasks().is_empty());
     }
 }
+
